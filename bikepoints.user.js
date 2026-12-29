@@ -23,6 +23,7 @@
 // @connect      media.githubusercontent.com
 // @connect      www.geoboundaries.org
 // @connect      www.odwb.be
+// @require      https://raw.githubusercontent.com/Lunkoe/bikepoints/main/stores-data.js
 // @updateURL    https://raw.githubusercontent.com/Lunkoe/bikepoints/main/bikepoints.user.js
 // @downloadURL  https://raw.githubusercontent.com/Lunkoe/bikepoints/main/bikepoints.user.js
 // @run-at       document-idle
