@@ -1,14 +1,21 @@
 // build-stores.mjs — Génère stores-data.js (Lidl & E.Leclerc alimentaires FR + BE)
 import { writeFileSync } from 'node:fs';
 
+const HEADERS = {
+  'User-Agent': 'Bikepoints-Builder/1.0 (+https://github.com/Lunkoe/bikepoints)',
+  'Accept': 'application/json',
+  'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
+};
+
 const MIRRORS = [
+  'https://overpass-api.de/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-  'https://overpass-api.de/api/interpreter'
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
 ];
+
 const NON_FOOD = /\b(drive|brico|jardi|auto|voyages?|culturel|optique|parapharmacie|location|station|man[eè]ge|sport|maison)\b/i;
 
-// Découpage FR métro + BE en bandes pour éviter tout timeout Overpass
+// Découpage FR métro + BE (requêtes légères)
 const BOXES = [
   [41.2, -5.3, 44.5, 2.0], [41.2, 2.0, 44.5, 9.7],
   [44.5, -5.3, 47.0, 2.0], [44.5, 2.0, 47.0, 9.7],
@@ -20,20 +27,29 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function queryOverpass(ql) {
   const body = `data=${encodeURIComponent(ql)}`;
-  for (const url of MIRRORS) {
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body,
-        signal: AbortSignal.timeout(30000)
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      if (!Array.isArray(json?.elements)) throw new Error('réponse invalide');
-      return json.elements;
-    } catch (e) {
-      console.warn(`  échec ${new URL(url).host}: ${e.message}`);
+  for (let pass = 0; pass < 2; pass++) {
+    for (const url of MIRRORS) {
+      const host = new URL(url).host;
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: HEADERS,
+          body,
+          signal: AbortSignal.timeout(60000)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        const json = JSON.parse(text);
+        if (!Array.isArray(json?.elements)) throw new Error(json?.remark || 'réponse invalide');
+        return json.elements;
+      } catch (e) {
+        console.warn(`  échec ${host}: ${e.message}`);
+        await sleep(1500);
+      }
+    }
+    if (pass === 0) {
+      console.log('  pause 5 s avant nouvel essai…');
+      await sleep(5000);
     }
   }
   throw new Error('Tous les miroirs Overpass ont échoué');
@@ -43,21 +59,20 @@ const byId = new Map();
 for (let i = 0; i < BOXES.length; i++) {
   const [s, w, n, e] = BOXES[i];
   const bb = `${s},${w},${n},${e}`;
-  const ql = `[out:json][timeout:25];(nwr["shop"~"^(supermarket|hypermarket|convenience)$"]["brand"~"Lidl|Leclerc",i](${bb});nwr["shop"~"^(supermarket|hypermarket|convenience)$"]["name"~"Lidl|Leclerc",i](${bb}););out center;`;
+  // Index exact sur brand:wikidata (Q151954 = Lidl, Q1273376 = E.Leclerc) — zéro regex lente
+  const ql = `[out:json][timeout:45];(nwr["brand:wikidata"="Q151954"]["shop"="supermarket"](${bb});nwr["brand:wikidata"="Q1273376"]["shop"="supermarket"](${bb});nwr["brand:wikidata"="Q1273376"]["shop"="convenience"](${bb}););out center;`;
   console.log(`Zone ${i + 1}/${BOXES.length} (${bb})…`);
   const els = await queryOverpass(ql);
+  let added = 0;
   for (const el of els) {
     const lat = el.lat ?? el.center?.lat;
     const lng = el.lon ?? el.center?.lon;
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
     const rawName = String(el.tags?.name || el.tags?.brand || '').trim();
-    const brand = String(el.tags?.brand || rawName).toLowerCase();
-    if (NON_FOOD.test(`${rawName} ${brand}`)) continue;
-    const isLidl = /\blidl\b/i.test(brand) || /^lidl\b/i.test(rawName);
-    const isLeclerc = /\bleclerc\b/i.test(brand) || /\bleclerc\b/i.test(rawName);
-    if (!isLidl && !isLeclerc) continue;
+    if (NON_FOOD.test(rawName)) continue;
+    const isLidl = el.tags?.['brand:wikidata'] === 'Q151954';
     const id = `${el.type[0]}${el.id}`;
-    // Format compact : [osmId, 'l'|'e', name, city, hours, lng, lat]
+    if (!byId.has(id)) added++;
     byId.set(id, [
       id,
       isLidl ? 'l' : 'e',
@@ -68,7 +83,8 @@ for (let i = 0; i < BOXES.length; i++) {
       Number(lat.toFixed(5))
     ]);
   }
-  await sleep(1000);
+  console.log(`  +${added} magasins (total : ${byId.size})`);
+  await sleep(2000);
 }
 
 const rows = [...byId.values()];
