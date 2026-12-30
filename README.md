@@ -1,6 +1,6 @@
 # Bikepoints
 
-Visualiseur automnal des points remarquables, lieux inédits, cimetières (repères d'eau) et magasins **Lidl / E.Leclerc** de **France** et de **Belgique** directement sur la carte **Komoot**.
+Points remarquables, lieux inédits, cimetières (repères d'eau) et magasins **Lidl / E.Leclerc** de **France** et de **Belgique** directement sur la carte **Komoot**.
 
 ## Installation
 
