@@ -252,12 +252,14 @@ const ACTIONS = {
     afterZoneChange();
   },
   'toggle-cem': () => {
-    showCemeteries = !showCemeteries; saveUi();
-    if (showCemeteries && !CEM_PTS) loadCemeteriesLazy();
-    else {
-      refresh();
-      if (showCemeteries && currentMap?.getZoom?.() < 8) toast('Zoomez un peu pour afficher les cimetières');
-    }
+  showCemeteries = !showCemeteries; saveUi();
+  if (showCemeteries && !CEM_PTS) {
+    renderToolbar();
+    loadCemeteriesLazy(true);
+  } else {
+    refresh();
+    if (showCemeteries && currentMap?.getZoom?.() < 8) toast('Zoomez un peu (zoom ≥ 8) pour voir les cimetières');
+ }
   },
   'toggle-stores': () => { showStores = !showStores; saveUi(); refresh(); if (showStores) loadStores(); },
   'hide-store': (id) => { hiddenStores.add(id); selectedId = null; hoveredId = null; saveUi(); refresh(); toast('Magasin masqué'); },
@@ -341,6 +343,7 @@ function watchMap() {
   if (!nodes.toolbar) mount();
   bindMap(map); refresh();
   if (!POINTS.length) loadFromWikidata();
+  if (showCemeteries && !CEM_PTS) loadCemeteriesLazy(false);
   else if (showStores) loadStores();
 }
 

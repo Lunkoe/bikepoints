@@ -327,10 +327,12 @@ async function loadFromWikidata() {
 }
 
 // --- Chargement paresseux des cimetières (cemeteries-data.json -> IDB) ---
-async function loadCemeteriesLazy() {
-  if (CEM_PTS || state.cemLoading || cemLoadFailed) return;
+async function loadCemeteriesLazy(manual = false) {
+  if (CEM_PTS || state.cemLoading) return;
+  if (cemLoadFailed && !manual) return;
+  cemLoadFailed = false;
   state.cemLoading = true;
-  renderToolbar();
+  if (nodes.toolbar) renderToolbar();
   try {
     const cached = await idbGet('cemeteries');
     if (cached?.pts?.length && Date.now() - (cached.cachedAt || 0) < CEMETERIES_TTL_MS) {
@@ -340,18 +342,20 @@ async function loadCemeteriesLazy() {
     }
     toast('Chargement des cimetières…');
     const json = JSON.parse(await httpGet(CEMETERIES_URL, {}, 30000));
-    if (!Array.isArray(json?.pts) || !json.pts.length) throw new Error('Format invalide');
+    if (!Array.isArray(json?.pts) || !json.pts.length) throw new Error('JSON vide ou invalide');
     CEM_PTS = new Float32Array(json.pts);
     cemCacheKey = null;
     await idbSet('cemeteries', { cachedAt: Date.now(), pts: CEM_PTS });
-    toast(`${(CEM_PTS.length / 2).toLocaleString('fr-FR')} cimetières prêts`);
+    const countTxt = (CEM_PTS.length / 2).toLocaleString('fr-FR');
+    if (currentMap?.getZoom?.() < 8) toast(`${countTxt} cimetières prêts — zoomez (≥ 8) pour les afficher`);
+    else toast(`${countTxt} cimetières prêts`);
   } catch (e) {
     cemLoadFailed = true;
     console.warn('[Bikepoints] cemeteries-data.json', e);
-    toast('cemeteries-data.json absent du dépôt (lancez build-cemeteries.mjs)');
+    toast(`Erreur cimetières : ${String(e?.message || 'inconnue').slice(0, 50)}`);
   } finally {
     state.cemLoading = false;
-    refresh();
+    if (nodes.toolbar) refresh();
   }
 }
 

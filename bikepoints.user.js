@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bikepoints
 // @namespace    https://github.com/Lunkoe/bikepoints
-// @version      0.3.0
+// @version      0.3.1
 // @description  Visualiseur automnal des points remarquables, lieux inédits, cimetières (JSON paresseux) et magasins Lidl / E.Leclerc sur Komoot.
 // @author       Lunkoe
 // @match        https://www.komoot.com/*
@@ -684,10 +684,12 @@
   }
   
   // --- Chargement paresseux des cimetières (cemeteries-data.json -> IDB) ---
-  async function loadCemeteriesLazy() {
-    if (CEM_PTS || state.cemLoading || cemLoadFailed) return;
+  async function loadCemeteriesLazy(manual = false) {
+    if (CEM_PTS || state.cemLoading) return;
+    if (cemLoadFailed && !manual) return;
+    cemLoadFailed = false;
     state.cemLoading = true;
-    renderToolbar();
+    if (nodes.toolbar) renderToolbar();
     try {
       const cached = await idbGet('cemeteries');
       if (cached?.pts?.length && Date.now() - (cached.cachedAt || 0) < CEMETERIES_TTL_MS) {
@@ -697,18 +699,20 @@
       }
       toast('Chargement des cimetières…');
       const json = JSON.parse(await httpGet(CEMETERIES_URL, {}, 30000));
-      if (!Array.isArray(json?.pts) || !json.pts.length) throw new Error('Format invalide');
+      if (!Array.isArray(json?.pts) || !json.pts.length) throw new Error('JSON vide ou invalide');
       CEM_PTS = new Float32Array(json.pts);
       cemCacheKey = null;
       await idbSet('cemeteries', { cachedAt: Date.now(), pts: CEM_PTS });
-      toast(`${(CEM_PTS.length / 2).toLocaleString('fr-FR')} cimetières prêts`);
+      const countTxt = (CEM_PTS.length / 2).toLocaleString('fr-FR');
+      if (currentMap?.getZoom?.() < 8) toast(`${countTxt} cimetières prêts — zoomez (≥ 8) pour les afficher`);
+      else toast(`${countTxt} cimetières prêts`);
     } catch (e) {
       cemLoadFailed = true;
       console.warn('[Bikepoints] cemeteries-data.json', e);
-      toast('cemeteries-data.json absent du dépôt (lancez build-cemeteries.mjs)');
+      toast(`Erreur cimetières : ${String(e?.message || 'inconnue').slice(0, 50)}`);
     } finally {
       state.cemLoading = false;
-      refresh();
+      if (nodes.toolbar) refresh();
     }
   }
   
@@ -1004,7 +1008,7 @@
     zones.forEach((z) => { box[0] = Math.min(box[0], z.box[0]); box[1] = Math.min(box[1], z.box[1]); box[2] = Math.max(box[2], z.box[2]); box[3] = Math.max(box[3], z.box[3]); });
     currentMap.fitBounds([[box[0], box[1]], [box[2], box[3]]], { padding: mapPadding(), duration: 700 });
   }
-  
+  let lastCemRef = null;
   function drawMap(facets = cachedFacets || computeFacets()) {
     const map = currentMap;
     if (!map || (typeof map.isStyleLoaded === 'function' && !map.isStyleLoaded())) return;
@@ -1012,10 +1016,15 @@
     const data = buildGeoJson(facets);
     try {
       Object.entries(SOURCES).forEach(([k, id]) => {
-        const src = map.getSource(id);
-        if (src) src.setData(data[k]);
-        else map.addSource(id, k === 'mask' ? { type: 'geojson', data: data[k], tolerance: 0, buffer: 64 } : { type: 'geojson', data: data[k] });
+      const src = map.getSource(id);
+      if (src) {
+          if (k === 'cem' && facets.cemPts === lastCemRef && display !== 'hidden') return;
+          src.setData(data[k]);
+      } else {
+          map.addSource(id, k === 'mask' ? { type: 'geojson', data: data[k], tolerance: 0, buffer: 64 } : { type: 'geojson', data: data[k] });
+      }
       });
+  lastCemRef = display === 'hidden' ? null : facets.cemPts;
     } catch (e) { return; }
   
     const before = map.getLayer('komoot-selected-marker') ? 'komoot-selected-marker' : undefined;
@@ -1381,12 +1390,14 @@
       afterZoneChange();
     },
     'toggle-cem': () => {
-      showCemeteries = !showCemeteries; saveUi();
-      if (showCemeteries && !CEM_PTS) loadCemeteriesLazy();
-      else {
-        refresh();
-        if (showCemeteries && currentMap?.getZoom?.() < 8) toast('Zoomez un peu pour afficher les cimetières');
-      }
+    showCemeteries = !showCemeteries; saveUi();
+    if (showCemeteries && !CEM_PTS) {
+      renderToolbar();
+      loadCemeteriesLazy(true);
+    } else {
+      refresh();
+      if (showCemeteries && currentMap?.getZoom?.() < 8) toast('Zoomez un peu (zoom ≥ 8) pour voir les cimetières');
+   }
     },
     'toggle-stores': () => { showStores = !showStores; saveUi(); refresh(); if (showStores) loadStores(); },
     'hide-store': (id) => { hiddenStores.add(id); selectedId = null; hoveredId = null; saveUi(); refresh(); toast('Magasin masqué'); },
@@ -1470,6 +1481,7 @@
     if (!nodes.toolbar) mount();
     bindMap(map); refresh();
     if (!POINTS.length) loadFromWikidata();
+    if (showCemeteries && !CEM_PTS) loadCemeteriesLazy(false);
     else if (showStores) loadStores();
   }
   
