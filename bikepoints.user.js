@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bikepoints
 // @namespace    https://github.com/Lunkoe/bikepoints
-// @version      0.1.0
+// @version      0.1.1
 // @description  Visualiseur automnal des points remarquables, lieux inédits, cimetières (Wikidata) et magasins Lidl / E.Leclerc sur Komoot.
 // @author       Lunkoe
 // @match        https://www.komoot.com/*
@@ -44,9 +44,9 @@
   const WIKIDATA_CONCURRENCY = 3;
   const SPARQL_URL = 'https://query.wikidata.org/sparql';
   const OVERPASS_MIRRORS = [
+    'https://overpass-api.de/api/interpreter',
     'https://overpass.private.coffee/api/interpreter',
-    'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-    'https://overpass-api.de/api/interpreter'
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
   ];
   const REGIONS_URL = 'https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/regions-version-simplifiee.geojson';
   const DEPS_URL = 'https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/departements-version-simplifiee.geojson';
@@ -176,6 +176,24 @@
   const isPureCem = (p) => p.tags.length === 1 && p.tags[0] === 'cemetery';
   const isPureStore = (p) => p.tags.length === 1 && (p.tags[0] === 'lidl' || p.tags[0] === 'leclerc');
   const isNonFoodBranch = (s) => /\b(drive|brico|jardi|auto|voyages?|culturel|optique|parapharmacie|location|station|man[eè]ge|sport|maison)\b/i.test(s);
+
+  // Accent obligatoire sur « fermé » pour ne jamais exclure « Ferme » (ex. Rue de la Ferme)
+  const CLOSED_TEXT = /(\bfermé(e|s|es)?\s+définitivement\b|\bdéfinitivement\s+fermé(e|s|es)?\b|\(\s*fermé(e)?\s*\)|\bpermanently\s+closed\b|\bclosed\s+permanently\b|\bancien\s+(lidl|e\.?\s*leclerc)\b|\bdéménagé\b)/i;
+
+  function isClosedStore(tags = {}) {
+    const yes = (v) => /^(yes|true|1)$/i.test(String(v || ''));
+    if (yes(tags.disused) || yes(tags.abandoned) || yes(tags.demolished) || yes(tags.razed) || yes(tags.ruins)) return true;
+    if (tags.end_date) return true;
+    if (/^(off|closed|fermé|fermée)$/i.test(String(tags.opening_hours || '').trim())) return true;
+    return CLOSED_TEXT.test(`${tags.name || ''} ${tags.note || ''} ${tags.description || ''} ${tags.fixme || ''}`);
+  }
+
+  function storeOsmUrl(id) {
+    const r = String(id).match(/^repo_([nwr])(\d+)$/);
+    if (r) return `https://www.openstreetmap.org/${{ n: 'node', w: 'way', r: 'relation' }[r[1]]}/${r[2]}`;
+    const o = String(id).match(/^osm_(?:lidl|leclerc)_(node|way|relation)_(\d+)$/);
+    return o ? `https://www.openstreetmap.org/${o[1]}/${o[2]}` : '';
+  }
 
   function cleanBeName(pr) {
     const raw = pickStr(pr.prov_name_fr) || pickStr(pr.prov_name_lower_fr) || pickStr(pr.prov_name_nl) || pickStr(pr.prov_name_lower_nl);
@@ -393,7 +411,7 @@
   async function fetchOverpass(ql) {
     let lastErr = null;
     const body = `data=${encodeURIComponent(ql)}`;
-    const headers = { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' };
+    const headers = { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', Accept: 'application/json' };
     for (const url of OVERPASS_MIRRORS) {
       try {
         const text = await httpRequest({ method: 'POST', url, data: body, headers, timeout: 22000 });
@@ -402,7 +420,7 @@
         return json;
       } catch (e) {
         lastErr = e;
-        console.warn(`[FRBE-POI] Overpass ${url.split('/')[2]}`, e);
+        console.warn(`[Bikepoints] Overpass ${url.split('/')[2]}`, e);
       }
     }
     throw lastErr || new Error('Overpass indisponible');
@@ -629,7 +647,7 @@
           ok++;
         } catch (e) {
           fail++;
-          console.warn(`[FRBE-POI] ${key}`, e);
+          console.warn(`[Bikepoints] ${key}`, e);
         } finally {
           done++;
           state.loadStatus = `Wikidata (${done}/${WIKIDATA_KEYS.length}) · ${CATEGORIES[key].label}`;
@@ -676,7 +694,7 @@
           mergeInto(byId, parseBindings(res?.results?.bindings || [], 'cemetery', "Cimetière (point d'eau)"));
           extraZones.add(focusZoneKey(zone));
           loaded++;
-        } catch (e) { console.warn('[FRBE-POI] Cimetières', zone.name, e); }
+        } catch (e) { console.warn('[Bikepoints] Cimetières', zone.name, e); }
       }
       if (loaded) {
         setPoints([...byId.values()]);
@@ -717,22 +735,21 @@
         renderToolbar();
         const [w, s, e, n] = t.box;
         const bb = `${s.toFixed(4)},${w.toFixed(4)},${n.toFixed(4)},${e.toFixed(4)}`;
-        const ql = `[out:json][timeout:20];(nwr["shop"~"^(supermarket|hypermarket|convenience)$"]["brand"~"Lidl|Leclerc",i](${bb});nwr["shop"~"^(supermarket|hypermarket|convenience)$"]["name"~"Lidl|Leclerc",i](${bb}););out center 600;`;
+        const notClosed = '[!"disused"][!"abandoned"][!"end_date"][!"demolished"][!"razed"][!"ruins"]';
+        const ql = `[out:json][timeout:25];(nwr["brand:wikidata"="Q151954"]["shop"="supermarket"]${notClosed}(${bb});nwr["brand:wikidata"="Q1273376"]["shop"="supermarket"]${notClosed}(${bb});nwr["brand:wikidata"="Q1273376"]["shop"="convenience"]${notClosed}(${bb}););out center 600;`;
         try {
           const data = await fetchOverpass(ql);
           const rows = (data.elements || []).map((el) => {
             const lat = el.lat ?? el.center?.lat;
             const lng = el.lon ?? el.center?.lon;
             if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-            const rawName = String(el.tags?.name || el.tags?.brand || '').trim();
-            const brand = String(el.tags?.brand || rawName).toLowerCase();
-            if (isNonFoodBranch(`${rawName} ${brand}`)) return null;
-            const isLidl = /\blidl\b/i.test(brand) || /^lidl\b/i.test(rawName);
-            const isLeclerc = /\bleclerc\b/i.test(brand) || /\bleclerc\b/i.test(rawName);
-            if (!isLidl && !isLeclerc) return null;
+            const tags = el.tags || {};
+            const rawName = String(tags.name || tags.brand || '').trim();
+            if (isNonFoodBranch(`${rawName} ${tags.brand || ''}`) || isClosedStore(tags)) return null;
+            const isLidl = tags['brand:wikidata'] === 'Q151954';
             const cat = isLidl ? 'lidl' : 'leclerc';
-            const city = el.tags?.['addr:city'] ? ` · ${el.tags['addr:city']}` : '';
-            const hours = el.tags?.opening_hours ? `Horaires : ${el.tags.opening_hours}` : '';
+            const city = tags['addr:city'] ? ` · ${tags['addr:city']}` : '';
+            const hours = tags.opening_hours ? `Horaires : ${tags.opening_hours}` : '';
             return {
               id: `osm_${cat}_${el.type}_${el.id}`,
               name: rawName || CATEGORIES[cat].label,
@@ -744,7 +761,7 @@
           if (t.key) storeZones.add(t.key);
           loaded++;
         } catch (e) {
-          console.warn('[FRBE-POI] Lidl/Leclerc', t.name, e);
+          console.warn('[Bikepoints] Lidl/Leclerc', t.name, e);
           toast(`Lidl / Leclerc indisponibles (${t.name})`);
         }
       }
@@ -831,6 +848,7 @@
   const selectedTiers = new Set(Array.isArray(savedUi.tiers) ? savedUi.tiers.map(Number).filter((t) => TIER_BY_ID[t]) : ALL_TIERS);
   const selectedRegions = new Set(initRegions);
   const selectedSubzones = new Set(initSubzones);
+  const hiddenStores = new Set(Array.isArray(savedUi.hiddenStores) ? savedUi.hiddenStores : []);
   let showCemeteries = Boolean(savedUi.showCemeteries);
   let showStores = Boolean(savedUi.showStores);
   const filters = {
@@ -844,7 +862,8 @@
   const saveUi = () => writeJson(KEYS.ui, {
     positions: ui.positions, activeCats: [...activeCats], knownCats: SCENIC_CAT_KEYS,
     tiers: [...selectedTiers], status: filters.status, minEle: filters.minEle,
-    regions: [...selectedRegions], subzones: [...selectedSubzones], showCemeteries, showStores
+    regions: [...selectedRegions], subzones: [...selectedSubzones],
+    hiddenStores: [...hiddenStores], showCemeteries, showStores
   });
 
   let display = 'full';
@@ -910,6 +929,7 @@
         continue;
       }
       if (isPureStore(p)) {
+        if (hiddenStores.has(p.id)) continue;
         if (zOk) storeCount++;
         if (showStores && zOk && (!q || p.search.includes(q))) {
           mapRetained.push(p);
@@ -1012,7 +1032,7 @@
   function exportGpx(list) {
     if (!list.length) return toast('Aucun point à exporter');
     const body = list.map((p) => `<wpt lat="${p.lat.toFixed(6)}" lon="${p.lng.toFixed(6)}">${p.ele ? `<ele>${p.ele}</ele>` : ''}<name>${esc(p.name)}</name><desc>${esc([p.subzone || p.region, p.tags.map((t) => CATEGORIES[t].label).join(', '), p.desc].filter(Boolean).join(' — '))}</desc></wpt>`).join('');
-    download(`poi-${slugify(activeZoneLabel())}.gpx`, `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="FRBE-POI" xmlns="http://www.topografix.com/GPX/1/1">${body}</gpx>`, 'application/gpx+xml');
+    download(`bikepoints-${slugify(activeZoneLabel())}.gpx`, `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="Bikepoints" xmlns="http://www.topografix.com/GPX/1/1">${body}</gpx>`, 'application/gpx+xml');
   }
 
   function importVisited(text) {
@@ -1073,7 +1093,7 @@
     try {
       if (!map.hasImage('frpts-icon-lidl')) map.addImage('frpts-icon-lidl', makeStoreIcon('#0050AA', 'L', '#FFF000'), { pixelRatio: 2 });
       if (!map.hasImage('frpts-icon-leclerc')) map.addImage('frpts-icon-leclerc', makeStoreIcon('#E65100', 'E', '#FFFFFF'), { pixelRatio: 2 });
-    } catch (e) { console.debug('[FRBE-POI] Icônes magasins', e); }
+    } catch (e) { console.debug('[Bikepoints] Icônes magasins', e); }
   }
 
   const SOURCES = { borders: 'frpts-borders', subborders: 'frpts-subborders', selected: 'frpts-selected', mask: 'frpts-mask', points: 'frpts-points' };
@@ -1114,9 +1134,7 @@
       { id: 'frpts-selected-line', type: 'line', source: SOURCES.selected, layout: round, paint: { 'line-color': '#9A3412', 'line-width': 2.2, 'line-opacity': 0.85 } },
       { id: 'frpts-dot-local', type: 'circle', source: SOURCES.points, minzoom: 9, filter: ['all', ['==', ['get', 'store'], 0], ['==', ['get', 'tier'], 0], ['==', ['get', 'selected'], 0]], paint: dotPaint },
       { id: 'frpts-dot-main', type: 'circle', source: SOURCES.points, filter: ['all', ['==', ['get', 'store'], 0], ['any', ['>=', ['get', 'tier'], 1], ['==', ['get', 'selected'], 1]]], layout: { 'circle-sort-key': ['get', 'tier'] }, paint: dotPaint },
-      // Halo de sélection sous l'icône magasin active
       { id: 'frpts-store-sel', type: 'circle', source: SOURCES.points, filter: ['all', ['==', ['get', 'store'], 1], ['==', ['get', 'selected'], 1]], paint: { 'circle-radius': byZoom(7, 13, 13, 20), 'circle-color': '#F59E0B', 'circle-opacity': 0.35, 'circle-stroke-width': 2.5, 'circle-stroke-color': '#D97706' } },
-      // Icônes carrées arrondies dédiées Lidl / E.Leclerc (ne nécessite pas de glyphs)
       {
         id: 'frpts-stores', type: 'symbol', source: SOURCES.points, minzoom: 7, filter: ['==', ['get', 'store'], 1],
         layout: {
@@ -1200,7 +1218,7 @@
     const before = map.getLayer('komoot-selected-marker') ? 'komoot-selected-marker' : undefined;
     layerDefs(map).forEach((l) => {
       if (!map.getLayer(l.id)) {
-        try { map.addLayer(l, before); } catch (e) { console.debug(`[FRBE-POI] ${l.id}`, e); }
+        try { map.addLayer(l, before); } catch (e) { console.debug(`[Bikepoints] ${l.id}`, e); }
       }
     });
 
@@ -1534,6 +1552,7 @@
             ${btn('export-gpx', 'GPX')}
             ${btn('export-visited', 'Export')}
             ${btn('pick-import', 'Import')}
+            ${hiddenStores.size ? btn('restore-stores', `Restaurer (${hiddenStores.size})`, '', 'Réafficher les magasins masqués') : ''}
             <input type="file" data-field="import" accept=".json,application/json" hidden>
           </div>
           <div class="frp-muted" style="margin-top:6px">Wikidata CC0 · OSM ODbL (${HAS_BUNDLED_STORES ? 'stores-data.js' : 'Overpass'}) · geoBoundaries${updated}</div>
@@ -1565,22 +1584,31 @@
     el.hidden = !p;
     if (!p) return;
     const pinned = p.id === selectedId;
-    const sq = isPureStore(p) ? ' frp-badge-sq' : '';
+    const store = isPureStore(p);
+    const sq = store ? ' frp-badge-sq' : '';
     const badges = p.tags.slice(0, 3).map((t) => `<span class="frp-badge${sq}" style="background:${CATEGORIES[t].color}">${esc(CATEGORIES[t].label)}</span>`).join('');
     const [, tierLbl, tierStars] = TIER_BY_ID[p.tier];
-    const meta = [p.subzone, p.region, p.ele ? `${p.ele} m` : '', !isPureStore(p) && !isPureCem(p) ? (tierStars ? `${tierStars} ${tierLbl}` : tierLbl) : ''].filter(Boolean).join(' · ');
+    const meta = [p.subzone, p.region, p.ele ? `${p.ele} m` : '', !store && !isPureCem(p) ? (tierStars ? `${tierStars} ${tierLbl}` : tierLbl) : ''].filter(Boolean).join(' · ');
+    const osmUrl = store ? safeUrl(storeOsmUrl(p.id)) : '';
+    const topRight = pinned
+      ? (store
+          ? btn('hide-store', 'Masquer', '', 'Masquer ce magasin (fermé définitivement)')
+          : btn('done', visited.has(p.id) ? '✓ Visité' : '+ Visité', visited.has(p.id) ? 'frp-btn-accent' : ''))
+        + btn('unselect', '✕')
+      : '<span class="frp-muted">P pour fixer</span>';
 
     el.style.pointerEvents = pinned ? 'auto' : 'none';
     el.innerHTML = `
       <div class="frp-head" data-drag>
         <div>${badges}</div>
-        <span style="white-space:nowrap">${pinned ? (!isPureStore(p) ? btn('done', visited.has(p.id) ? '✓ Visité' : '+ Visité', visited.has(p.id) ? 'frp-btn-accent' : '') : '') + btn('unselect', '✕') : '<span class="frp-muted">P pour fixer</span>'}</span>
+        <span style="white-space:nowrap">${topRight}</span>
       </div>
       ${p.image ? `<img class="frp-img" src="${esc(p.image)}" alt="" loading="lazy">` : ''}
       <div style="font-size:16px;font-weight:800;margin-bottom:2px">${esc(p.name)}</div>
       ${meta ? `<div class="frp-muted" style="margin-bottom:4px"><strong>${esc(meta)}</strong></div>` : ''}
       ${p.desc ? `<div class="frp-muted" style="margin-bottom:8px">${esc(p.desc)}</div>` : ''}
-      ${p.wiki ? `<a href="${esc(p.wiki)}" target="_blank" rel="noopener">Wikipédia ↗</a>` : ''}`;
+      ${p.wiki ? `<a href="${esc(p.wiki)}" target="_blank" rel="noopener">Wikipédia ↗</a>` : ''}
+      ${osmUrl ? `<a href="${esc(osmUrl)}" target="_blank" rel="noopener">Voir / corriger sur OSM ↗</a>` : ''}`;
     el.querySelectorAll('[data-action]').forEach((b) => { b.dataset.id = p.id; });
   }
 
@@ -1626,6 +1654,14 @@
     'toggle-stores': () => {
       showStores = !showStores; saveUi(); refresh();
       if (showStores) loadStores();
+    },
+    'hide-store': (id) => {
+      hiddenStores.add(id); selectedId = null; hoveredId = null;
+      saveUi(); refresh(); toast('Magasin masqué');
+    },
+    'restore-stores': () => {
+      hiddenStores.clear();
+      saveUi(); refresh(); toast('Magasins masqués restaurés');
     },
     tab: (id) => { view.tab = id; renderPanel(); },
     'cycle-display': () => { display = { full: 'dots', dots: 'hidden', hidden: 'full' }[display]; drawMap(); renderToolbar(); },
