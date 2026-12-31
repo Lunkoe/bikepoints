@@ -3,15 +3,11 @@ const IDB_NAME = 'france_poi_db_v1';
 const IDB_STORE = 'cache';
 const PAGE_SIZE = 100;
 const WIKIDATA_CONCURRENCY = 3;
-const CEMETERIES_TTL_MS = 30 * 24 * 3600 * 1000;
+const DATA_TTL_MS = 30 * 24 * 3600 * 1000;
 
 const SPARQL_URL = 'https://query.wikidata.org/sparql';
 const CEMETERIES_URL = 'https://raw.githubusercontent.com/Lunkoe/bikepoints/main/cemeteries-data.json';
-const OVERPASS_MIRRORS = [
-  'https://overpass-api.de/api/interpreter',
-  'https://overpass.private.coffee/api/interpreter',
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
-];
+const STORES_URL = 'https://raw.githubusercontent.com/Lunkoe/bikepoints/main/stores-data.json';
 const REGIONS_URL = 'https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/regions-version-simplifiee.geojson';
 const DEPS_URL = 'https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/departements-version-simplifiee.geojson';
 const BE_META_URL = 'https://www.geoboundaries.org/api/current/gbOpen/BEL/ADM0/';

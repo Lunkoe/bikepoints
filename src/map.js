@@ -26,13 +26,17 @@ function ensureStoreIcons(map) {
   } catch (e) {}
 }
 
-const SOURCES = { borders: 'frpts-borders', subborders: 'frpts-subborders', selected: 'frpts-selected', mask: 'frpts-mask', cem: 'frpts-cem', points: 'frpts-points' };
+const SOURCES = { borders: 'frpts-borders', subborders: 'frpts-subborders', selected: 'frpts-selected', mask: 'frpts-mask', cem: 'frpts-cem', stores: 'frpts-stores', points: 'frpts-points' };
 const HIT_LAYERS = ['frpts-stores', 'frpts-dot-main', 'frpts-dot-local'];
 const LABEL_LAYERS = ['frpts-lbl-top', 'frpts-lbl-mid', 'frpts-lbl-low'];
 const boundMaps = new WeakSet();
 const byZoom = (z1, v1, z2, v2) => ['interpolate', ['linear'], ['zoom'], z1, v1, z2, v2];
 const radiusByTier = (sel, t4, t3, t2, t1, t0) => ['case', ['==', ['get', 'selected'], 1], sel, ['match', ['get', 'tier'], 4, t4, 3, t3, 2, t2, 1, t1, t0]];
 const labelStyle = (font, minz, maxz, s1, s2) => ({ 'symbol-sort-key': ['-', 0, ['get', 'score']], 'text-field': ['get', 'name'], 'text-font': font, 'text-size': byZoom(minz, s1, maxz, s2), 'text-variable-anchor': ['top', 'bottom', 'left', 'right'], 'text-radial-offset': 0.78 });
+
+let lastCemRef = null;
+let lastStoresRef = null;
+let lastStoreSel = '';
 
 function getLabelFont(map) {
   const style = map.getStyle();
@@ -55,13 +59,12 @@ function layerDefs(map) {
     { id: 'frpts-borders-line', type: 'line', source: SOURCES.borders, layout: round, paint: { 'line-color': '#78350F', 'line-width': byZoom(5, 1.1, 11, 2), 'line-opacity': 0.42 } },
     { id: 'frpts-subborders-line', type: 'line', source: SOURCES.subborders, layout: round, paint: { 'line-color': '#92400E', 'line-width': 1, 'line-opacity': 0.4, 'line-dasharray': [3, 3] } },
     { id: 'frpts-selected-line', type: 'line', source: SOURCES.selected, layout: round, paint: { 'line-color': '#9A3412', 'line-width': 2.2, 'line-opacity': 0.85 } },
-    // Couche cimetières dédiée (source séparée, 0 impact sur POINTS)
     { id: 'frpts-cem-dots', type: 'circle', source: SOURCES.cem, minzoom: 8, paint: { 'circle-radius': byZoom(8, 2.2, 13, 4.6), 'circle-color': '#64748B', 'circle-stroke-width': 1, 'circle-stroke-color': '#FFFBF2', 'circle-opacity': 0.86 } },
-    { id: 'frpts-dot-local', type: 'circle', source: SOURCES.points, minzoom: 9, filter: ['all', ['==', ['get', 'store'], 0], ['==', ['get', 'tier'], 0], ['==', ['get', 'selected'], 0]], paint: dotPaint },
-    { id: 'frpts-dot-main', type: 'circle', source: SOURCES.points, filter: ['all', ['==', ['get', 'store'], 0], ['any', ['>=', ['get', 'tier'], 1], ['==', ['get', 'selected'], 1]]], layout: { 'circle-sort-key': ['get', 'tier'] }, paint: dotPaint },
-    { id: 'frpts-store-sel', type: 'circle', source: SOURCES.points, filter: ['all', ['==', ['get', 'store'], 1], ['==', ['get', 'selected'], 1]], paint: { 'circle-radius': byZoom(7, 13, 13, 20), 'circle-color': '#F59E0B', 'circle-opacity': 0.35, 'circle-stroke-width': 2.5, 'circle-stroke-color': '#D97706' } },
+    { id: 'frpts-dot-local', type: 'circle', source: SOURCES.points, minzoom: 9, filter: ['all', ['==', ['get', 'tier'], 0], ['==', ['get', 'selected'], 0]], paint: dotPaint },
+    { id: 'frpts-dot-main', type: 'circle', source: SOURCES.points, filter: ['any', ['>=', ['get', 'tier'], 1], ['==', ['get', 'selected'], 1]], layout: { 'circle-sort-key': ['get', 'tier'] }, paint: dotPaint },
+    { id: 'frpts-store-sel', type: 'circle', source: SOURCES.stores, filter: ['==', ['get', 'selected'], 1], paint: { 'circle-radius': byZoom(7, 13, 13, 20), 'circle-color': '#F59E0B', 'circle-opacity': 0.35, 'circle-stroke-width': 2.5, 'circle-stroke-color': '#D97706' } },
     {
-      id: 'frpts-stores', type: 'symbol', source: SOURCES.points, minzoom: 7, filter: ['==', ['get', 'store'], 1],
+      id: 'frpts-stores', type: 'symbol', source: SOURCES.stores, minzoom: 7,
       layout: {
         'icon-image': ['case', ['==', ['get', 'cat'], 'lidl'], 'frpts-icon-lidl', 'frpts-icon-leclerc'],
         'icon-size': byZoom(7, ['case', ['==', ['get', 'selected'], 1], 0.85, 0.58], 13, ['case', ['==', ['get', 'selected'], 1], 1.25, 1.0]),
@@ -73,19 +76,19 @@ function layerDefs(map) {
   if (font) {
     const lblPaint = { 'text-color': ['case', ['==', ['get', 'done'], 1], '#3F6212', '#2C1E14'], 'text-halo-color': '#FFFBF2', 'text-halo-width': 2.3 };
     defs.push(
-      { id: 'frpts-lbl-top', type: 'symbol', source: SOURCES.points, minzoom: 6, filter: ['all', ['==', ['get', 'store'], 0], ['>=', ['get', 'tier'], 3]], layout: labelStyle(font, 6, 12, 10.5, 13), paint: lblPaint },
-      { id: 'frpts-lbl-mid', type: 'symbol', source: SOURCES.points, minzoom: 8, filter: ['all', ['==', ['get', 'store'], 0], ['==', ['get', 'tier'], 2]], layout: labelStyle(font, 8, 12, 10, 12), paint: lblPaint },
-      { id: 'frpts-lbl-low', type: 'symbol', source: SOURCES.points, minzoom: 10, filter: ['all', ['==', ['get', 'store'], 0], ['<=', ['get', 'tier'], 1]], layout: labelStyle(font, 10, 13, 9.5, 11), paint: lblPaint }
+      { id: 'frpts-lbl-top', type: 'symbol', source: SOURCES.points, minzoom: 6, filter: ['>=', ['get', 'tier'], 3], layout: labelStyle(font, 6, 12, 10.5, 13), paint: lblPaint },
+      { id: 'frpts-lbl-mid', type: 'symbol', source: SOURCES.points, minzoom: 8, filter: ['==', ['get', 'tier'], 2], layout: labelStyle(font, 8, 12, 10, 12), paint: lblPaint },
+      { id: 'frpts-lbl-low', type: 'symbol', source: SOURCES.points, minzoom: 10, filter: ['<=', ['get', 'tier'], 1], layout: labelStyle(font, 10, 13, 9.5, 11), paint: lblPaint }
     );
   }
   return defs;
 }
 
-const hasAllLayers = (map) => Boolean(map.getSource(SOURCES.points) && map.getLayer('frpts-dot-main') && map.getLayer('frpts-stores') && map.getLayer('frpts-cem-dots'));
+const hasAllLayers = (map) => Boolean(map.getSource(SOURCES.points) && map.getSource(SOURCES.stores) && map.getLayer('frpts-dot-main') && map.getLayer('frpts-stores') && map.getLayer('frpts-cem-dots'));
 
-function buildGeoJson(facets) {
+function buildGeoJson(facets, needCem, needStores) {
   const fc = (features) => ({ type: 'FeatureCollection', features });
-  if (display === 'hidden') return { borders: fc([]), subborders: fc([]), selected: fc([]), mask: fc([]), cem: fc([]), points: fc([]) };
+  if (display === 'hidden') return { borders: fc([]), subborders: fc([]), selected: fc([]), mask: fc([]), cem: fc([]), stores: fc([]), points: fc([]) };
 
   const seenSel = new Set(), list = [];
   for (const p of facets.mapRetained) { list.push(p); if (p.id === selectedId) seenSel.add(p.id); }
@@ -94,20 +97,26 @@ function buildGeoJson(facets) {
   const points = list.map((p) => ({
     type: 'Feature',
     properties: {
-      id: p.id, cat: p.cat, store: isPureStore(p) ? 1 : 0,
-      name: p.ele ? `${p.name} (${p.ele} m)` : p.name,
+      id: p.id, name: p.ele ? `${p.name} (${p.ele} m)` : p.name,
       score: p.score, tier: p.tier, done: visited.has(p.id) ? 1 : 0, selected: p.id === selectedId ? 1 : 0,
       color: p.id === selectedId ? '#2C1E14' : visited.has(p.id) ? '#4D7C0F' : CATEGORIES[p.cat].color
     },
     geometry: { type: 'Point', coordinates: [p.lng, p.lat] }
   }));
-  const cem = facets.cemPts.map((coord) => ({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: coord } }));
+
+  const cem = needCem ? facets.cemPts.map((coord) => ({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: coord } })) : null;
+  const stores = needStores ? facets.storePts.map((s) => ({
+    type: 'Feature',
+    properties: { id: s.id, cat: s.cat, tier: 0, selected: s.id === selectedId ? 1 : 0 },
+    geometry: { type: 'Point', coordinates: [s.lng, s.lat] }
+  })) : null;
+
   const borders = [...REGIONS, ...(BE_BORDER ? [BE_BORDER] : [])].map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom }));
   const subborders = [...selectedRegions].flatMap((r) => subzonesForRegion(r)).map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom }));
   const focus = activeFocusZones();
   const maskFeat = focus.length === 1 ? buildMaskFeature(focus[0].geom) : null;
   const selectedFeats = focus.length >= 2 ? focus.map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom })) : [];
-  return { borders: fc(borders), subborders: fc(subborders), selected: fc(selectedFeats), mask: fc(maskFeat ? [maskFeat] : []), cem: fc(cem), points: fc(points) };
+  return { borders: fc(borders), subborders: fc(subborders), selected: fc(selectedFeats), mask: fc(maskFeat ? [maskFeat] : []), cem: cem ? fc(cem) : null, stores: stores ? fc(stores) : null, points: fc(points) };
 }
 
 function mapPadding() {
@@ -121,23 +130,27 @@ function zoomToActiveZone() {
   zones.forEach((z) => { box[0] = Math.min(box[0], z.box[0]); box[1] = Math.min(box[1], z.box[1]); box[2] = Math.max(box[2], z.box[2]); box[3] = Math.max(box[3], z.box[3]); });
   currentMap.fitBounds([[box[0], box[1]], [box[2], box[3]]], { padding: mapPadding(), duration: 700 });
 }
-let lastCemRef = null;
+
 function drawMap(facets = cachedFacets || computeFacets()) {
   const map = currentMap;
   if (!map || (typeof map.isStyleLoaded === 'function' && !map.isStyleLoaded())) return;
   ensureStoreIcons(map);
-  const data = buildGeoJson(facets);
+
+  const curStoreSel = selectedId && STORES_BY_ID.has(selectedId) ? selectedId : '';
+  const needCem = display === 'hidden' || !map.getSource(SOURCES.cem) || facets.cemPts !== lastCemRef;
+  const needStores = display === 'hidden' || !map.getSource(SOURCES.stores) || facets.storePts !== lastStoresRef || curStoreSel !== lastStoreSel;
+  const data = buildGeoJson(facets, needCem, needStores);
+
   try {
     Object.entries(SOURCES).forEach(([k, id]) => {
-    const src = map.getSource(id);
-    if (src) {
-        if (k === 'cem' && facets.cemPts === lastCemRef && display !== 'hidden') return;
-        src.setData(data[k]);
-    } else {
-        map.addSource(id, k === 'mask' ? { type: 'geojson', data: data[k], tolerance: 0, buffer: 64 } : { type: 'geojson', data: data[k] });
-    }
+      if (data[k] === null) return;
+      const src = map.getSource(id);
+      if (src) src.setData(data[k]);
+      else map.addSource(id, k === 'mask' ? { type: 'geojson', data: data[k], tolerance: 0, buffer: 64 } : { type: 'geojson', data: data[k] });
     });
-lastCemRef = display === 'hidden' ? null : facets.cemPts;
+    lastCemRef = display === 'hidden' ? null : facets.cemPts;
+    lastStoresRef = display === 'hidden' ? null : facets.storePts;
+    lastStoreSel = display === 'hidden' ? '' : curStoreSel;
   } catch (e) { return; }
 
   const before = map.getLayer('komoot-selected-marker') ? 'komoot-selected-marker' : undefined;
@@ -197,8 +210,7 @@ function bindMap(map) {
     if (map !== currentMap) return;
     mousePoint = e.point;
     const id = pointAt(e.point, 10);
-    const hasHit = Boolean(id || cemAt(e.point, 8));
-    if (hasHit) map.getCanvas().style.cursor = 'pointer';
+    if (id || cemAt(e.point, 8)) map.getCanvas().style.cursor = 'pointer';
     else if (hoveredId) map.getCanvas().style.cursor = '';
     if (id === hoveredId) return;
     hoveredId = id;

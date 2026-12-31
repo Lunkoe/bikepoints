@@ -7,15 +7,22 @@ let DEPS = [];
 let BE_PROVS = [];
 let BE_BORDER = null;
 let beBorderSource = '';
-let storeZones = new Set();
 let savedUpdatedAt = null;
 let dataReady = false;
 
-// Cimetières externalisés (hors POINTS pour garder le filtrage ultra léger)
-let CEM_PTS = null; // Float32Array [lng, lat, lng, lat, ...]
+// Couches externes lazy (hors POINTS -> démarrage instantané, filtrage ultra léger)
+let CEM_PTS = null; // Float32Array [lng, lat, ...]
 let cemCacheKey = null;
 let cemFiltered = [];
 let cemLoadFailed = false;
+
+let STORES = null;
+let STORES_BY_ID = new Map();
+let storeCacheKey = null;
+let storeFiltered = [];
+let storeLoadFailed = false;
+
+const getItemById = (id) => BY_ID.get(id) || STORES_BY_ID.get(id) || null;
 
 const visited = loadVisited();
 const savedUi = readJson(KEYS.ui, null) || readJson(KEYS.legacyUi, {});
@@ -51,7 +58,7 @@ const saveUi = () => writeJson(KEYS.ui, {
 
 let display = 'full';
 let selectedId = null;
-let selectedCem = null; // [lng, lat]
+let selectedCem = null;
 let hoveredId = null;
 let panelOpen = false;
 let zoneMenuOpen = false;
@@ -62,11 +69,11 @@ let blockClickUntil = 0;
 let cachedFacets = null;
 
 // --- Réseau ---
-function httpRequest({ method = 'GET', url, data = null, headers = {}, timeout = 25000 }) {
+function httpGet(url, headers = {}, timeout = 25000) {
   return new Promise((resolve, reject) => {
     if (typeof GM_xmlhttpRequest === 'function') {
       GM_xmlhttpRequest({
-        method, url, data, headers, timeout,
+        method: 'GET', url, headers, timeout,
         onload: (r) => r.status >= 200 && r.status < 300 ? resolve(r.responseText) : reject(Object.assign(new Error(`HTTP ${r.status}`), { status: r.status })),
         onerror: () => reject(new Error('réseau')),
         ontimeout: () => reject(new Error('timeout'))
@@ -75,26 +82,10 @@ function httpRequest({ method = 'GET', url, data = null, headers = {}, timeout =
     }
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), timeout);
-    fetch(url, { method, body: data, headers, signal: ctrl.signal })
+    fetch(url, { headers, signal: ctrl.signal })
       .then((r) => { clearTimeout(t); if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), { status: r.status }); return r.text(); })
       .then(resolve, (e) => { clearTimeout(t); reject(e.name === 'AbortError' ? new Error('timeout') : e); });
   });
-}
-
-const httpGet = (url, headers = {}, timeout = 25000) => httpRequest({ method: 'GET', url, headers, timeout });
-
-async function fetchOverpass(ql) {
-  let lastErr = null;
-  const body = `data=${encodeURIComponent(ql)}`;
-  const headers = { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', Accept: 'application/json' };
-  for (const url of OVERPASS_MIRRORS) {
-    try {
-      const json = JSON.parse(await httpRequest({ method: 'POST', url, data: body, headers, timeout: 22000 }));
-      if (!Array.isArray(json?.elements)) throw new Error(json?.remark || 'réponse invalide');
-      return json;
-    } catch (e) { lastErr = e; }
-  }
-  throw lastErr || new Error('Overpass indisponible');
 }
 
 async function fetchSparql(query, attempt = 0) {
@@ -171,13 +162,14 @@ function ensureBoundariesInBackground() {
     if (changed) {
       await idbSet('boundaries', { regions: packZones(REGIONS), deps: packZones(DEPS), beProvs: packZones(BE_PROVS), beBorder: BE_BORDER ? { type: 'Feature', properties: {}, geometry: BE_BORDER.geom } : null, beBorderSource });
       if (POINTS.length) { setPoints(POINTS, true); await saveDataset(); }
+      cemCacheKey = null; storeCacheKey = null;
       if (currentMap) refresh();
     }
   })().finally(() => { boundariesPromise = null; });
   return boundariesPromise;
 }
 
-// --- Points & Magasins ---
+// --- Points Wikidata ---
 function computeTier(tags, sitelinks, ele) {
   if (tags.includes('unesco') || sitelinks >= 50 || (tags.includes('col') && ele >= 2000)) return 4;
   if (sitelinks >= 22 || (tags.includes('col') && ele >= 1500)) return 3;
@@ -186,13 +178,12 @@ function computeTier(tags, sitelinks, ele) {
 }
 
 function normalizePoint(p, forceLocate = false) {
-  const tags = [...new Set((Array.isArray(p.tags) ? p.tags : [p.cat]).filter((t) => CATEGORIES[t]))];
+  const tags = [...new Set((Array.isArray(p.tags) ? p.tags : [p.cat]).filter((t) => CATEGORIES[t] && !STORE_CATS.has(t)))];
   if (!tags.length) return null;
   const cat = tags.slice().sort((a, b) => CATEGORIES[b].priority - CATEGORIES[a].priority)[0];
   const sitelinks = Number(p.sitelinks) || 0;
   const ele = Number(p.ele) > 0 ? Math.round(Number(p.ele)) : null;
-  const lng = Number(p.lng);
-  const lat = Number(p.lat);
+  const lng = Number(p.lng), lat = Number(p.lat);
   const rawCountry = p.country === 'BE' || p.country === 'FR' ? p.country : '';
 
   let country = rawCountry, region = p.region, subzone = p.subzone;
@@ -213,8 +204,7 @@ function normalizePoint(p, forceLocate = false) {
 const strip = (p) => ({ id: p.id, name: p.name, desc: p.desc, cat: p.cat, tags: p.tags, country: p.country, region: p.region, subzone: p.subzone, lng: p.lng, lat: p.lat, ele: p.ele, sitelinks: p.sitelinks, image: p.image, wiki: p.wiki });
 
 function parseBindings(bindings, cat) {
-  const out = [];
-  const seen = new Set();
+  const out = [], seen = new Set();
   for (const b of bindings) {
     const id = (b.item?.value || '').split('/').pop();
     const name = b.itemLabel?.value || '';
@@ -245,30 +235,15 @@ function mergeInto(byId, rows) {
   }
 }
 
-function readBundledStores() {
-  const raw = win.FRBE_STORES_DATA || window.FRBE_STORES_DATA;
-  if (!Array.isArray(raw) || !raw.length) return [];
-  return raw.map(([id, code, name, city, hours, lng, lat]) => {
-    const cat = code === 'l' ? 'lidl' : 'leclerc';
-    return {
-      id: `repo_${id}`, name: name || CATEGORIES[cat].label,
-      desc: [CATEGORIES[cat].label + (city ? ` · ${city}` : ''), hours ? `Horaires : ${hours}` : ''].filter(Boolean).join(' — '),
-      cat, tags: [cat], country: '', lng: Number(lng), lat: Number(lat), ele: null, sitelinks: 0, image: '', wiki: ''
-    };
-  });
-}
-
-const HAS_BUNDLED_STORES = Boolean((win.FRBE_STORES_DATA || window.FRBE_STORES_DATA)?.length);
-
 function setPoints(list, forceLocate = false) {
   POINTS = list.map((p) => normalizePoint(p, forceLocate)).filter(Boolean);
   BY_ID = new Map(POINTS.map((p) => [p.id, p]));
-  SCENIC_TOTAL = POINTS.reduce((n, p) => n + (isPureStore(p) ? 0 : 1), 0);
+  SCENIC_TOTAL = POINTS.length;
 }
 
 async function saveDataset() {
   savedUpdatedAt = Date.now();
-  await idbSet('dataset', { updatedAt: savedUpdatedAt, items: POINTS.map(strip), storeZones: [...storeZones] });
+  await idbSet('dataset', { updatedAt: savedUpdatedAt, items: POINTS.map(strip) });
 }
 
 async function loadSavedPoints() {
@@ -282,21 +257,18 @@ async function loadSavedPoints() {
   assignDepParents();
 
   const src = Array.isArray(saved?.items) && saved.items.length ? saved : readJson(KEYS.data, null);
-  const byId = new Map();
   if (Array.isArray(src?.items) && src.items.length) {
     savedUpdatedAt = src.updatedAt || null;
-    storeZones = new Set(Array.isArray(src.storeZones) ? src.storeZones : []);
-    src.items.forEach((p) => {
-      if (p.cat === 'cemetery' && (!p.tags || p.tags.length === 1)) return;
-      if (HAS_BUNDLED_STORES && String(p.id).startsWith('osm_l')) return;
-      byId.set(p.id, p);
+    // Ignore les anciens cimetières et magasins stockés dans dataset avant leur passage en JSON lazy
+    const clean = src.items.filter((p) => {
+      if (p.cat === 'cemetery' && (!p.tags || p.tags.length === 1)) return false;
+      if (STORE_CATS.has(p.cat) && (!p.tags || p.tags.length === 1)) return false;
+      return true;
     });
+    if (clean.length) setPoints(clean, false);
   }
-  if (HAS_BUNDLED_STORES) mergeInto(byId, readBundledStores());
-  if (byId.size) setPoints([...byId.values()], false);
   dataReady = true;
   ensureBoundariesInBackground();
-  if (showCemeteries) loadCemeteriesLazy();
 }
 
 async function loadFromWikidata() {
@@ -335,7 +307,7 @@ async function loadCemeteriesLazy(manual = false) {
   if (nodes.toolbar) renderToolbar();
   try {
     const cached = await idbGet('cemeteries');
-    if (cached?.pts?.length && Date.now() - (cached.cachedAt || 0) < CEMETERIES_TTL_MS) {
+    if (cached?.pts?.length && Date.now() - (cached.cachedAt || 0) < DATA_TTL_MS) {
       CEM_PTS = cached.pts instanceof Float32Array ? cached.pts : new Float32Array(cached.pts);
       cemCacheKey = null;
       return;
@@ -372,10 +344,7 @@ function getFilteredCemeteries() {
       const lng = CEM_PTS[i], lat = CEM_PTS[i + 1];
       for (const z of focus) {
         const [w, s, e, n] = z.box;
-        if (lng >= w && lng <= e && lat >= s && lat <= n && pointInGeom(lng, lat, z.geom)) {
-          out.push([lng, lat]);
-          break;
-        }
+        if (lng >= w && lng <= e && lat >= s && lat <= n && pointInGeom(lng, lat, z.geom)) { out.push([lng, lat]); break; }
       }
     }
   }
@@ -384,50 +353,72 @@ function getFilteredCemeteries() {
   return out;
 }
 
-const focusZoneKey = (z) => (z.parent ? `s:${z.parent}|${z.name}` : z.name === 'Belgique' ? 'BE' : (BE_PROVS.includes(z) ? `s:Belgique|${z.name}` : `r:${z.name}`));
+// --- Chargement paresseux des magasins (stores-data.json -> IDB) ---
+function unpackStores(rows) {
+  const list = rows.map(([id, code, name, city, hours, lng, lat]) => {
+    const cat = code === 'l' ? 'lidl' : 'leclerc';
+    const label = CATEGORIES[cat].label;
+    return {
+      id: `repo_${id}`, name: name || label,
+      desc: [label + (city ? ` · ${city}` : ''), hours ? `Horaires : ${hours}` : ''].filter(Boolean).join(' — '),
+      cat, tags: [cat], region: '', subzone: '', lng: Number(lng), lat: Number(lat),
+      ele: null, tier: 0, score: 0, image: '', wiki: '',
+      search: `${name || ''} ${city || ''} ${label}`.toLowerCase()
+    };
+  });
+  STORES = list;
+  STORES_BY_ID = new Map(list.map((s) => [s.id, s]));
+  storeCacheKey = null;
+}
 
-async function loadStores() {
-  if (!showStores || HAS_BUNDLED_STORES || state.storeLoading) return;
-  const targets = activeFocusZones().filter((z) => !storeZones.has(focusZoneKey(z))).map((z) => ({ key: focusZoneKey(z), name: z.name, box: z.box }));
-  if (!targets.length && !activeFocusZones().length && currentMap?.getBounds) {
-    const b = currentMap.getBounds();
-    const [s, w, n, e] = [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()];
-    if (n - s > 2.5 || e - w > 3.5) return toast('Sélectionnez une zone (ou zoomez) pour Lidl / Leclerc');
-    targets.push({ key: null, name: 'la vue', box: [w, s, e, n] });
-  }
-  if (!targets.length) return;
-
+async function loadStoresLazy(manual = false) {
+  if (STORES || state.storeLoading) return;
+  if (storeLoadFailed && !manual) return;
+  storeLoadFailed = false;
   state.storeLoading = true;
-  const byId = new Map(POINTS.map((p) => [p.id, strip(p)]));
-  const before = byId.size;
-  let loaded = 0;
+  if (nodes.toolbar) renderToolbar();
   try {
-    for (const t of targets) {
-      state.loadStatus = `Lidl / Leclerc (${t.name})…`; renderToolbar();
-      const [w, s, e, n] = t.box;
-      const bb = `${s.toFixed(4)},${w.toFixed(4)},${n.toFixed(4)},${e.toFixed(4)}`;
-      const nc = '[!"disused"][!"abandoned"][!"end_date"][!"demolished"][!"razed"][!"ruins"]';
-      const ql = `[out:json][timeout:25];(nwr["brand:wikidata"="Q151954"]["shop"="supermarket"]${nc}(${bb});nwr["brand:wikidata"="Q1273376"]["shop"="supermarket"]${nc}(${bb});nwr["brand:wikidata"="Q1273376"]["shop"="convenience"]${nc}(${bb}););out center 600;`;
-      try {
-        const data = await fetchOverpass(ql);
-        const rows = (data.elements || []).map((el) => {
-          const lat = el.lat ?? el.center?.lat, lng = el.lon ?? el.center?.lon;
-          if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-          const tags = el.tags || {};
-          const rawName = String(tags.name || tags.brand || '').trim();
-          if (isNonFoodBranch(`${rawName} ${tags.brand || ''}`) || isClosedStore(tags)) return null;
-          const cat = tags['brand:wikidata'] === 'Q151954' ? 'lidl' : 'leclerc';
-          const city = tags['addr:city'] ? ` · ${tags['addr:city']}` : '';
-          const hours = tags.opening_hours ? `Horaires : ${tags.opening_hours}` : '';
-          return { id: `osm_${cat}_${el.type}_${el.id}`, name: rawName || CATEGORIES[cat].label, desc: [CATEGORIES[cat].label + city, hours].filter(Boolean).join(' — '), cat, tags: [cat], country: '', lng, lat, ele: null, sitelinks: 0, image: '', wiki: '' };
-        }).filter(Boolean);
-        mergeInto(byId, rows);
-        if (t.key) storeZones.add(t.key);
-        loaded++;
-      } catch (e) { toast(`Lidl / Leclerc indisponibles (${t.name})`); }
+    const cached = await idbGet('stores');
+    if (Array.isArray(cached?.rows) && cached.rows.length && Date.now() - (cached.cachedAt || 0) < DATA_TTL_MS) {
+      unpackStores(cached.rows);
+      return;
     }
-    if (loaded) { setPoints([...byId.values()]); await saveDataset(); toast(`+${byId.size - before} Lidl / E.Leclerc`); }
-  } finally { state.storeLoading = false; if (!state.loading) state.loadStatus = ''; refresh(); }
+    toast('Chargement Lidl / E.Leclerc…');
+    const json = JSON.parse(await httpGet(STORES_URL, {}, 30000));
+    const rows = Array.isArray(json) ? json : json?.rows;
+    if (!Array.isArray(rows) || !rows.length) throw new Error('JSON vide ou invalide');
+    unpackStores(rows);
+    await idbSet('stores', { cachedAt: Date.now(), rows });
+    const countTxt = rows.length.toLocaleString('fr-FR');
+    if (currentMap?.getZoom?.() < 7) toast(`${countTxt} magasins prêts — zoomez (≥ 7) pour les afficher`);
+    else toast(`${countTxt} magasins Lidl / E.Leclerc prêts`);
+  } catch (e) {
+    storeLoadFailed = true;
+    console.warn('[Bikepoints] stores-data.json', e);
+    toast(`Erreur magasins : ${String(e?.message || 'inconnue').slice(0, 50)}`);
+  } finally {
+    state.storeLoading = false;
+    if (nodes.toolbar) refresh();
+  }
+}
+
+function getFilteredStores() {
+  if (!showStores || !STORES) return [];
+  const zKey = `${[...selectedRegions].sort().join(',')}|${[...selectedSubzones].sort().join(',')}|${hiddenStores.size}`;
+  if (storeCacheKey === zKey) return storeFiltered;
+  const focus = activeFocusZones();
+  const out = [];
+  for (const s of STORES) {
+    if (hiddenStores.has(s.id)) continue;
+    if (!focus.length) { out.push(s); continue; }
+    for (const z of focus) {
+      const [w, so, e, n] = z.box;
+      if (s.lng >= w && s.lng <= e && s.lat >= so && s.lat <= n && pointInGeom(s.lng, s.lat, z.geom)) { out.push(s); break; }
+    }
+  }
+  storeCacheKey = zKey;
+  storeFiltered = out;
+  return out;
 }
 
 // --- Filtrage à facettes ---
@@ -459,19 +450,10 @@ function computeFacets(useView = filters.inViewOnly) {
   const regionCounts = {};
   const retained = [];
   const mapRetained = [];
-  let storeCount = 0, progTotal = 0, progDone = 0;
+  let progTotal = 0, progDone = 0;
 
   for (const p of POINTS) {
     const zOk = matchesZone(p, withSub);
-    if (isPureStore(p)) {
-      if (hiddenStores.has(p.id)) continue;
-      if (zOk) storeCount++;
-      if (showStores && zOk && (!q || p.search.includes(q))) {
-        mapRetained.push(p);
-        if (searchStore && (!useView || isInView(p))) retained.push(p);
-      }
-      continue;
-    }
     if (zOk) { progTotal++; if (visited.has(p.id)) progDone++; }
     if (!matchesStatus(p) || !matchesEle(p) || (q && !p.search.includes(q))) continue;
     const cOk = matchesCat(p), tOk = matchesTier(p);
@@ -481,12 +463,19 @@ function computeFacets(useView = filters.inViewOnly) {
       if (p.region && p.region !== 'France') regionCounts[`r:${p.region}`] = (regionCounts[`r:${p.region}`] || 0) + 1;
       if (p.subzone) regionCounts[`s:${p.region}|${p.subzone}`] = (regionCounts[`s:${p.region}|${p.subzone}`] || 0) + 1;
     }
-    if (zOk && tOk) p.tags.forEach((t) => { if (!STORE_CATS.has(t)) catCounts[t] = (catCounts[t] || 0) + 1; });
+    if (zOk && tOk) p.tags.forEach((t) => { catCounts[t] = (catCounts[t] || 0) + 1; });
     if (zOk && cOk) tierCounts[p.tier]++;
     if (zOk && cOk && tOk) retained.push(p);
   }
+
   const cemPts = getFilteredCemeteries();
-  return { catCounts, tierCounts, regionCounts, retained, mapRetained, cemPts, cemCount: cemPts.length, storeCount, progTotal, progDone };
+  const storePts = getFilteredStores();
+  if (searchStore && storePts.length) {
+    for (const s of storePts) {
+      if (s.search.includes(q) && (!useView || isInView(s))) retained.push(s);
+    }
+  }
+  return { catCounts, tierCounts, regionCounts, retained, mapRetained, cemPts, cemCount: cemPts.length, storePts, storeCount: storePts.length, progTotal, progDone };
 }
 
 function subzonesForRegion(rName) {

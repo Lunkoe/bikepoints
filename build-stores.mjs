@@ -112,6 +112,6 @@ for (let i = 0; i < BOXES.length; i++) {
 }
 
 const rows = [...byId.values()];
-const js = `// Généré le ${new Date().toISOString().slice(0, 10)} — ${rows.length} magasins (© contributeurs OpenStreetMap, ODbL)\nwindow.FRBE_STORES_DATA = ${JSON.stringify(rows)};\n`;
-writeFileSync('stores-data.js', js, 'utf8');
-console.log(`Terminé : ${rows.length} magasins écrits dans stores-data.js (${skippedClosed} fermés et ${skippedNonFood} non-alimentaires écartés).`);
+const out = { updatedAt: new Date().toISOString().slice(0, 10), count: rows.length, rows };
+writeFileSync('stores-data.json', JSON.stringify(out), 'utf8');
+console.log(`Terminé : ${rows.length} magasins écrits dans stores-data.json (${skippedClosed} fermés et ${skippedNonFood} non-alimentaires écartés).`);
