@@ -46,4 +46,8 @@ La touche `P` et les préfixes `frp` / `frpts-` / `__francePoiKomootMap` éviten
     ├── storage.js         # IndexedDB, visited, download
     ├── data.js            # chargement Wikidata / JSON lazy, frontières, facettes
     ├── map.js             # hook MapLibre, icônes canvas, couches, événements
+<<<<<<< HEAD
     └── ui.js              # styles, barre, menu Zones, volet, fiche, actions
+=======
+    └── ui.js              # styles, barre, menu Zones, volet, fiche, actions
+>>>>>>> 748207b833028eb12ee0fa1d72d15c2fbe1a1819
