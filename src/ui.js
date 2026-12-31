@@ -128,7 +128,7 @@ function renderToolbar(facets = cachedFacets || computeFacets()) {
   const storeLbl = state.storeLoading ? 'Lidl/Leclerc…' : (showStores && facets.storeCount ? `Lidl/Leclerc (${facets.storeCount})` : 'Lidl/Leclerc');
   nodes.toolbar.innerHTML = `<span data-drag style="cursor:grab;color:#8C6E54" title="Déplacer">⠿</span>`
     + btn('toggle-panel', state.loading ? 'Chargement…' : `POI (${facets.retained.length})${changed ? ' •' : ''}`, panelOpen ? 'frp-btn-accent' : '', 'Ouvrir liste et filtres')
-    + btn('toggle-zone-menu', `${esc(activeZoneLabel())} ▾`, zoneMenuOpen || selectedRegions.size ? 'frp-btn-accent' : '', 'Choisir régions / départements')
+    + btn('toggle-zone-menu', `${esc(activeZoneLabel())} ▾`, zoneMenuOpen || zoneMode !== 'all' ? 'frp-btn-accent' : '', 'Choisir régions / départements')
     + btn('toggle-cem', cemLbl, showCemeteries ? 'frp-btn-cem' : '', "Cimetières (points d'eau)")
     + btn('toggle-stores', storeLbl, showStores ? 'frp-btn-store' : '', 'Magasins Lidl & E.Leclerc')
     + btn('cycle-display', labels[display], '', 'Changer le mode d’affichage');
@@ -143,33 +143,45 @@ function renderZoneMenu(facets = cachedFacets || computeFacets()) {
 
   const menuScroll = el.scrollTop;
   const rc = facets.regionCounts;
-  const regChips = [...REGIONS.map((r) => r.name), 'Belgique']
-    .map((name) => chipBtn('toggle-region', name, selectedRegions.has(name), name, rc[`r:${name}`] || 0))
-    .join('');
+  const regOnly = zoneMode === 'custom' && !beSelected && REGIONS.length > 0 && selectedRegions.size === REGIONS.length && !selectedSubzones.size;
+  const beOnly = zoneMode === 'custom' && beSelected && !selectedRegions.size;
 
-  const subSections = [...selectedRegions].map((rName) => {
+  const regChips = REGIONS.map((r) => chipBtn('toggle-region', r.name, selectedRegions.has(r.name), r.name, rc[`r:${r.name}`] || 0)).join('');
+  const subSectionHtml = (rName, title) => {
     const subs = subzonesForRegion(rName);
     if (!subs.length) return '';
     const chips = subs.map((sz) => {
       const key = `${rName}|${sz.name}`;
       return chipBtn('toggle-subzone', key, selectedSubzones.has(key), sz.name, rc[`s:${key}`] || 0);
     }).join('');
-    return `<div class="frp-sec"><div class="frp-sec-lbl"><span>${esc(rName === 'Belgique' ? 'Provinces belges' : `Départements · ${rName}`)}</span></div><div class="frp-chips">${chips}</div></div>`;
-  }).join('');
+    return `<div class="frp-sec"><div class="frp-sec-lbl"><span>${esc(title)}</span><span><button type="button" class="frp-link-btn" data-action="sub-all" data-id="${esc(rName)}">Tout cocher</button>·<button type="button" class="frp-link-btn" data-action="sub-none" data-id="${esc(rName)}">Tout décocher</button></span></div><div class="frp-chips">${chips}</div></div>`;
+  };
+
+  const subSections = [
+    ...(beSelected ? [subSectionHtml('Belgique', 'Provinces belges')] : []),
+    ...[...selectedRegions].map((rName) => subSectionHtml(rName, `Départements · ${rName}`))
+  ].join('');
 
   el.innerHTML = `
-    <div class="frp-head"><strong>Régions & départements</strong>${btn('close-zone-menu', '✕')}</div>
-    <div class="frp-row">${btn('zone-all', 'Tout (FR+BE)', !selectedRegions.size ? 'frp-btn-accent' : '')}${btn('zone-fr', 'France')}${btn('zone-be', 'Belgique')}${selectedRegions.size ? btn('zoom-zones', 'Zoomer') : ''}</div>
-    <div class="frp-sec">${REGIONS.length ? `<div class="frp-chips">${regChips}</div>` : '<span class="frp-muted">Chargement des frontières…</span>'}</div>
+    <div class="frp-head"><strong>Zones</strong>${btn('close-zone-menu', '✕')}</div>
+    <div class="frp-row">
+      ${btn('zone-all', 'Tout (FR+BE)', zoneMode === 'all' ? 'frp-btn-accent' : '')}
+      ${btn('zone-fr', 'France', regOnly ? 'frp-btn-accent' : '')}
+      ${btn('zone-be', 'Belgique', beOnly ? 'frp-btn-accent' : '')}
+    </div>
+    <div class="frp-sec">
+      <div class="frp-sec-lbl"><span>Régions (France)</span><span>${btn('reg-all', 'Tout cocher', 'frp-link-btn')}·${btn('reg-none', 'Tout décocher', 'frp-link-btn')}</span></div>
+      ${REGIONS.length ? `<div class="frp-chips">${regChips}</div>` : '<span class="frp-muted">Chargement des frontières…</span>'}
+    </div>
     ${subSections}
-    <div class="frp-muted">Cochez plusieurs zones librement. Sans sous-zone cochée, toute la région est incluse.</div>`;
+    <div class="frp-muted">Sans sous-zone cochée dans une région, toute la région est incluse.</div>`;
   el.scrollTop = menuScroll;
 }
 
 function zoneProgressBar(facets) {
-  if (!facets.progTotal || (!facets.progDone && !selectedRegions.size)) return '';
+  if (!facets.progTotal || (!facets.progDone && zoneMode === 'all')) return '';
   const pct = Math.round((facets.progDone / facets.progTotal) * 100);
-  return `<div class="frp-muted" style="margin-bottom:3px">${esc(selectedRegions.size ? activeZoneLabel() : 'FR + BE')} · <strong>${facets.progDone} / ${facets.progTotal}</strong> visités (${pct} %)</div><div class="frp-prog"><div style="width:${pct}%"></div></div>`;
+  return `<div class="frp-muted" style="margin-bottom:3px">${esc(zoneMode === 'all' ? 'FR + BE' : activeZoneLabel())} · <strong>${facets.progDone} / ${facets.progTotal}</strong> visités (${pct} %)</div><div class="frp-prog"><div style="width:${pct}%"></div></div>`;
 }
 
 function pointRow(p, extra = '') {
@@ -346,11 +358,29 @@ const ACTIONS = {
   'toggle-panel': () => { view.shown = PAGE_SIZE; setOverlays(!panelOpen, false); },
   'toggle-zone-menu': () => setOverlays(false, !zoneMenuOpen),
   'close-zone-menu': () => setOverlays(panelOpen, false),
-  'zone-all': () => { selectedRegions.clear(); selectedSubzones.clear(); afterZoneChange(); },
-  'zone-fr': () => { selectedRegions.clear(); selectedSubzones.clear(); REGIONS.forEach((r) => selectedRegions.add(r.name)); afterZoneChange(); zoomToActiveZone(); },
-  'zone-be': () => { selectedRegions.clear(); selectedSubzones.clear(); selectedRegions.add('Belgique'); afterZoneChange(); zoomToActiveZone(); },
-  'zoom-zones': () => { setOverlays(panelOpen, false); zoomToActiveZone(); },
+  'zone-all': () => { zoneMode = 'all'; beSelected = false; selectedRegions.clear(); selectedSubzones.clear(); afterZoneChange(); },
+  'zone-fr': () => { zoneMode = 'custom'; beSelected = false; selectedSubzones.clear(); selectedRegions.clear(); REGIONS.forEach((r) => selectedRegions.add(r.name)); afterZoneChange(); zoomToActiveZone(); },
+  'zone-be': () => { zoneMode = 'custom'; beSelected = true; selectedRegions.clear(); selectedSubzones.clear(); afterZoneChange(); zoomToActiveZone(); },
+  'reg-all': () => { zoneMode = 'custom'; REGIONS.forEach((r) => selectedRegions.add(r.name)); afterZoneChange(); },
+  'reg-none': () => {
+    zoneMode = 'custom';
+    selectedRegions.clear();
+    for (const k of [...selectedSubzones]) if (!k.startsWith('Belgique|')) selectedSubzones.delete(k);
+    afterZoneChange();
+  },
+  'sub-all': (r) => {
+    zoneMode = 'custom';
+    if (r === 'Belgique') beSelected = true;
+    else selectedRegions.add(r);
+    subzonesForRegion(r).forEach((sz) => selectedSubzones.add(`${r}|${sz.name}`));
+    afterZoneChange();
+  },
+  'sub-none': (r) => {
+    for (const k of [...selectedSubzones]) if (k.startsWith(`${r}|`)) selectedSubzones.delete(k);
+    afterZoneChange();
+  },
   'toggle-region': (r) => {
+    zoneMode = 'custom';
     if (selectedRegions.has(r)) {
       selectedRegions.delete(r);
       for (const k of [...selectedSubzones]) if (k.startsWith(`${r}|`)) selectedSubzones.delete(k);
@@ -358,9 +388,10 @@ const ACTIONS = {
     afterZoneChange();
   },
   'toggle-subzone': (key) => {
+    zoneMode = 'custom';
     const r = key.slice(0, key.indexOf('|'));
     if (selectedSubzones.has(key)) selectedSubzones.delete(key);
-    else { selectedRegions.add(r); selectedSubzones.add(key); }
+    else { if (r === 'Belgique') beSelected = true; else selectedRegions.add(r); selectedSubzones.add(key); }
     afterZoneChange();
   },
   'toggle-cem': () => { showCemeteries = !showCemeteries; toggleLazyLayer(showCemeteries, CEM_PTS, loadCemeteriesLazy, 8, 'les cimetières'); },
@@ -388,6 +419,7 @@ const ACTIONS = {
   'reset-filters': () => {
     Object.assign(filters, { status: 'all', minEle: 0, search: '', inViewOnly: false });
     if (selectedId && STORES_BY_ID.has(selectedId)) selectedId = null;
+    zoneMode = 'all'; beSelected = false;
     selectedRegions.clear(); selectedSubzones.clear();
     cemCacheKey = null; storeCacheKey = null;
     showCemeteries = false; showStores = false; selectedCem = null;

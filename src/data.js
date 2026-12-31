@@ -31,18 +31,22 @@ const initCats = Array.isArray(savedUi.activeCats)
   ? [...new Set([...savedUi.activeCats.filter((k) => SCENIC_CAT_KEYS.includes(k)), ...SCENIC_CAT_KEYS.filter((k) => !knownCats.has(k))])]
   : SCENIC_CAT_KEYS;
 
-const initRegions = Array.isArray(savedUi.regions)
+const rawInitRegions = Array.isArray(savedUi.regions)
   ? savedUi.regions
   : (savedUi.region && savedUi.region !== 'all' && savedUi.region !== 'FR' ? [savedUi.region === 'BE' ? 'Belgique' : savedUi.region] : []);
+const initBe = typeof savedUi.beSelected === 'boolean' ? savedUi.beSelected : rawInitRegions.includes('Belgique');
+const initRegions = rawInitRegions.filter((r) => r !== 'Belgique');
 const initSubzones = Array.isArray(savedUi.subzones)
   ? savedUi.subzones
-  : (savedUi.subzone && savedUi.subzone !== 'all' && initRegions.length === 1 ? [`${initRegions[0]}|${savedUi.subzone}`] : []);
+  : (savedUi.subzone && savedUi.subzone !== 'all' && rawInitRegions.length === 1 ? [`${rawInitRegions[0]}|${savedUi.subzone}`] : []);
 
 const ui = { positions: savedUi.positions || {} };
 const activeCats = new Set(initCats);
 const selectedTiers = new Set(Array.isArray(savedUi.tiers) ? savedUi.tiers.map(Number).filter((t) => TIER_BY_ID[t]) : ALL_TIERS);
 const selectedRegions = new Set(initRegions);
 const selectedSubzones = new Set(initSubzones);
+let beSelected = initBe;
+let zoneMode = savedUi.zoneMode === 'custom' || initRegions.length || initBe ? 'custom' : 'all';
 const hiddenStores = new Set(Array.isArray(savedUi.hiddenStores) ? savedUi.hiddenStores : []);
 let showCemeteries = Boolean(savedUi.showCemeteries);
 let showStores = Boolean(savedUi.showStores);
@@ -52,7 +56,7 @@ const state = { loading: false, cemLoading: false, storeLoading: false, cancelle
 const saveUi = () => writeJson(KEYS.ui, {
   positions: ui.positions, activeCats: [...activeCats], knownCats: SCENIC_CAT_KEYS,
   tiers: [...selectedTiers], status: filters.status, minEle: filters.minEle,
-  regions: [...selectedRegions], subzones: [...selectedSubzones],
+  zoneMode, beSelected, regions: [...selectedRegions], subzones: [...selectedSubzones],
   hiddenStores: [...hiddenStores], showCemeteries, showStores
 });
 
@@ -259,7 +263,6 @@ async function loadSavedPoints() {
   const src = Array.isArray(saved?.items) && saved.items.length ? saved : readJson(KEYS.data, null);
   if (Array.isArray(src?.items) && src.items.length) {
     savedUpdatedAt = src.updatedAt || null;
-    // Ignore les anciens cimetières et magasins stockés dans dataset avant leur passage en JSON lazy
     const clean = src.items.filter((p) => {
       if (p.cat === 'cemetery' && (!p.tags || p.tags.length === 1)) return false;
       if (STORE_CATS.has(p.cat) && (!p.tags || p.tags.length === 1)) return false;
@@ -331,28 +334,6 @@ async function loadCemeteriesLazy(manual = false) {
   }
 }
 
-function getFilteredCemeteries() {
-  if (!showCemeteries || !CEM_PTS) return [];
-  const zKey = `${[...selectedRegions].sort().join(',')}|${[...selectedSubzones].sort().join(',')}`;
-  if (cemCacheKey === zKey) return cemFiltered;
-  const focus = activeFocusZones();
-  const out = [];
-  if (!focus.length) {
-    for (let i = 0; i < CEM_PTS.length; i += 2) out.push([CEM_PTS[i], CEM_PTS[i + 1]]);
-  } else {
-    for (let i = 0; i < CEM_PTS.length; i += 2) {
-      const lng = CEM_PTS[i], lat = CEM_PTS[i + 1];
-      for (const z of focus) {
-        const [w, s, e, n] = z.box;
-        if (lng >= w && lng <= e && lat >= s && lat <= n && pointInGeom(lng, lat, z.geom)) { out.push([lng, lat]); break; }
-      }
-    }
-  }
-  cemCacheKey = zKey;
-  cemFiltered = out;
-  return out;
-}
-
 // --- Chargement paresseux des magasins (stores-data.json -> IDB) ---
 function unpackStores(rows) {
   const list = rows.map(([id, code, name, city, hours, lng, lat]) => {
@@ -402,23 +383,56 @@ async function loadStoresLazy(manual = false) {
   }
 }
 
-function getFilteredStores() {
-  if (!showStores || !STORES) return [];
-  const zKey = `${[...selectedRegions].sort().join(',')}|${[...selectedSubzones].sort().join(',')}|${hiddenStores.size}`;
-  if (storeCacheKey === zKey) return storeFiltered;
+// --- Filtrage commun par zones ---
+function filterByFocus(items, isStore = false) {
+  if (zoneMode === 'all') return isStore ? items.filter((s) => !hiddenStores.has(s.id)) : items;
   const focus = activeFocusZones();
+  if (!focus.length) return [];
   const out = [];
-  for (const s of STORES) {
-    if (hiddenStores.has(s.id)) continue;
-    if (!focus.length) { out.push(s); continue; }
-    for (const z of focus) {
-      const [w, so, e, n] = z.box;
-      if (s.lng >= w && s.lng <= e && s.lat >= so && s.lat <= n && pointInGeom(s.lng, s.lat, z.geom)) { out.push(s); break; }
+  if (isStore) {
+    for (const s of items) {
+      if (hiddenStores.has(s.id)) continue;
+      for (const z of focus) {
+        const [w, so, e, n] = z.box;
+        if (s.lng >= w && s.lng <= e && s.lat >= so && s.lat <= n && pointInGeom(s.lng, s.lat, z.geom)) { out.push(s); break; }
+      }
+    }
+  } else {
+    for (let i = 0; i < items.length; i += 2) {
+      const lng = items[i], lat = items[i + 1];
+      for (const z of focus) {
+        const [w, so, e, n] = z.box;
+        if (lng >= w && lng <= e && lat >= so && lat <= n && pointInGeom(lng, lat, z.geom)) { out.push([lng, lat]); break; }
+      }
     }
   }
-  storeCacheKey = zKey;
-  storeFiltered = out;
   return out;
+}
+
+const zoneCacheSig = () => `${zoneMode}|${beSelected ? 1 : 0}|${[...selectedRegions].sort().join(',')}|${[...selectedSubzones].sort().join(',')}`;
+
+function getFilteredCemeteries() {
+  if (!showCemeteries || !CEM_PTS) return [];
+  const zKey = zoneCacheSig();
+  if (cemCacheKey === zKey) return cemFiltered;
+  if (zoneMode === 'all') {
+    const all = [];
+    for (let i = 0; i < CEM_PTS.length; i += 2) all.push([CEM_PTS[i], CEM_PTS[i + 1]]);
+    cemFiltered = all;
+  } else {
+    cemFiltered = filterByFocus(CEM_PTS, false);
+  }
+  cemCacheKey = zKey;
+  return cemFiltered;
+}
+
+function getFilteredStores() {
+  if (!showStores || !STORES) return [];
+  const zKey = `${zoneCacheSig()}|${hiddenStores.size}`;
+  if (storeCacheKey === zKey) return storeFiltered;
+  storeFiltered = filterByFocus(STORES, true);
+  storeCacheKey = zKey;
+  return storeFiltered;
 }
 
 // --- Filtrage à facettes ---
@@ -429,9 +443,10 @@ function regionsWithSubSet() {
 }
 
 function matchesZone(p, withSub = regionsWithSubSet()) {
-  if (!selectedRegions.size && !selectedSubzones.size) return true;
+  if (zoneMode === 'all') return true;
   const sk = p.subzone ? `${p.region}|${p.subzone}` : '';
   if (sk && selectedSubzones.has(sk)) return true;
+  if (p.region === 'Belgique') return beSelected && !withSub.has('Belgique');
   return selectedRegions.has(p.region) && !withSub.has(p.region);
 }
 
@@ -463,7 +478,7 @@ function computeFacets(useView = filters.inViewOnly) {
       if (p.region && p.region !== 'France') regionCounts[`r:${p.region}`] = (regionCounts[`r:${p.region}`] || 0) + 1;
       if (p.subzone) regionCounts[`s:${p.region}|${p.subzone}`] = (regionCounts[`s:${p.region}|${p.subzone}`] || 0) + 1;
     }
-    if (zOk && tOk) p.tags.forEach((t) => { catCounts[t] = (catCounts[t] || 0) + 1; });
+    if (zOk && tOk) p.tags.forEach((t) => { if (!STORE_CATS.has(t)) catCounts[t] = (catCounts[t] || 0) + 1; });
     if (zOk && cOk) tierCounts[p.tier]++;
     if (zOk && cOk && tOk) retained.push(p);
   }
@@ -483,19 +498,31 @@ function subzonesForRegion(rName) {
 }
 
 function activeFocusZones() {
+  if (zoneMode === 'all') return [];
   const withSub = regionsWithSubSet();
   const out = [];
+  if (beSelected) {
+    if (withSub.has('Belgique')) BE_PROVS.forEach((sz) => { if (selectedSubzones.has(`Belgique|${sz.name}`)) out.push(sz); });
+    else if (BE_BORDER) out.push(BE_BORDER);
+  }
   for (const rName of selectedRegions) {
     if (withSub.has(rName)) subzonesForRegion(rName).forEach((sz) => { if (selectedSubzones.has(`${rName}|${sz.name}`)) out.push(sz); });
-    else if (rName === 'Belgique') { if (BE_BORDER) out.push(BE_BORDER); }
     else { const reg = REGIONS.find((x) => x.name === rName); if (reg) out.push(reg); }
   }
   return out;
 }
 
 function activeZoneLabel() {
-  if (!selectedRegions.size) return 'Zones';
-  const names = [], withSub = regionsWithSubSet();
+  if (zoneMode === 'all') return 'Zones';
+  const withSub = regionsWithSubSet();
+  if (!beSelected && !selectedRegions.size) return '0 zone';
+  if (beSelected && !selectedRegions.size && !withSub.has('Belgique')) return 'Belgique';
+  if (!beSelected && REGIONS.length && selectedRegions.size === REGIONS.length && !withSub.size) return 'France';
+  const names = [];
+  if (beSelected) {
+    if (withSub.has('Belgique')) { for (const sk of selectedSubzones) if (sk.startsWith('Belgique|')) names.push(sk.slice(9)); }
+    else names.push('Belgique');
+  }
   for (const rName of selectedRegions) {
     if (withSub.has(rName)) { for (const sk of selectedSubzones) if (sk.startsWith(`${rName}|`)) names.push(sk.slice(rName.length + 1).replace(/\s*\(\d+[AB]?\)$/, '')); }
     else names.push(rName);
@@ -504,7 +531,7 @@ function activeZoneLabel() {
 }
 
 const countActiveFilters = () => [
-  selectedRegions.size > 0, filters.minEle > 0, selectedTiers.size < ALL_TIERS.length,
+  zoneMode !== 'all', filters.minEle > 0, selectedTiers.size < ALL_TIERS.length,
   activeCats.size < SCENIC_CAT_KEYS.length, filters.status !== 'all', filters.search.trim() !== '', filters.inViewOnly
 ].filter(Boolean).length;
 

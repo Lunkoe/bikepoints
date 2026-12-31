@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bikepoints
 // @namespace    https://github.com/Lunkoe/bikepoints
-// @version      0.4.0
+// @version      0.4.1
 // @description  Visualiseur automnal des points remarquables, lieux inédits, cimetières et magasins Lidl / E.Leclerc (JSON paresseux) sur Komoot.
 // @author       Lunkoe
 // @match        https://www.komoot.com/*
@@ -31,101 +31,102 @@
   const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   // ---- src/config.js ----
+  // --- Stockage & paramètres généraux ---
   const KEYS = { data: 'france1000_data_v1', done: 'france1000_visited_v1', ui: 'frbe_poi_ui_v6', legacyUi: 'frbe_poi_ui_v5' };
   const IDB_NAME = 'france_poi_db_v1';
   const IDB_STORE = 'cache';
   const PAGE_SIZE = 100;
   const WIKIDATA_CONCURRENCY = 3;
-  const DATA_TTL_MS = 30 * 24 * 3600 * 1000;
+  const DATA_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+  const AREA_BOX = { minLat: 41.2, maxLat: 51.55, minLng: -5.3, maxLng: 9.7 };
+  
+  // --- Endpoints & données externes ---
+  const REPO_RAW = 'https://raw.githubusercontent.com/Lunkoe/bikepoints/main';
+  const FR_GEO_RAW = 'https://raw.githubusercontent.com/gregoiredavid/france-geojson/master';
   
   const SPARQL_URL = 'https://query.wikidata.org/sparql';
-  const CEMETERIES_URL = 'https://raw.githubusercontent.com/Lunkoe/bikepoints/main/cemeteries-data.json';
-  const STORES_URL = 'https://raw.githubusercontent.com/Lunkoe/bikepoints/main/stores-data.json';
-  const REGIONS_URL = 'https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/regions-version-simplifiee.geojson';
-  const DEPS_URL = 'https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/departements-version-simplifiee.geojson';
+  const CEMETERIES_URL = `${REPO_RAW}/cemeteries-data.json`;
+  const STORES_URL = `${REPO_RAW}/stores-data.json`;
+  const REGIONS_URL = `${FR_GEO_RAW}/regions-version-simplifiee.geojson`;
+  const DEPS_URL = `${FR_GEO_RAW}/departements-version-simplifiee.geojson`;
   const BE_META_URL = 'https://www.geoboundaries.org/api/current/gbOpen/BEL/ADM0/';
   const BE_PROVS_URL = 'https://www.odwb.be/api/explore/v2.1/catalog/datasets/provincesprovincies-belgium/exports/geojson?lang=fr';
-  const AREA_BOX = { minLat: 41.2, maxLat: 51.55, minLng: -5.3, maxLng: 9.7 };
-  const MASK_RING = [[-30, 25], [35, 25], [35, 70], [-30, 70], [-30, 25]];
   
-  const FR_BE = 'VALUES ?country { wd:Q142 wd:Q31 }';
-  const buildQuery = (where, hasEle = false, tail = '') => `
-    SELECT DISTINCT ?item ?itemLabel ?itemDescription ?coord ?sitelinks${hasEle ? ' ?ele' : ''} ?image ?frwiki ?country WHERE {
-      ${where}
-      ${hasEle ? 'OPTIONAL { ?item wdt:P2044 ?ele . }' : ''}
-      OPTIONAL { ?item wdt:P18 ?image . }
-      OPTIONAL { ?frwiki schema:about ?item ; schema:isPartOf <https://fr.wikipedia.org/> . }
-      SERVICE wikibase:label { bd:serviceParam wikibase:language "fr,en". }
-    } ${tail}`;
-  
-  const MONUMENT_QUERY = `
-    SELECT DISTINCT ?item ?itemLabel ?itemDescription ?coord ?sitelinks ?image ?frwiki ?country WHERE {
-      { ?item wdt:P1435 wd:Q10387684 ; wdt:P17 wd:Q142 ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . BIND(wd:Q142 AS ?country) FILTER(?sitelinks >= 10) }
-      UNION
-      { ?item wdt:P1435 wd:Q2218240 ; wdt:P17 wd:Q31 ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . BIND(wd:Q31 AS ?country) FILTER(?sitelinks >= 3) }
-      OPTIONAL { ?item wdt:P18 ?image . }
-      OPTIONAL { ?frwiki schema:about ?item ; schema:isPartOf <https://fr.wikipedia.org/> . }
-      SERVICE wikibase:label { bd:serviceParam wikibase:language "fr,en". }
-    } ORDER BY DESC(?sitelinks) LIMIT 1250`;
-  
-  const CAT_DEFS = {
-    unesco:     ['UNESCO', '#7E22CE', 10, `${FR_BE} ?item wdt:P757 ?whc ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`],
-    village:    ['Plus Beau Village', '#15803D', 9, 'VALUES ?assoc { wd:Q1010307 wd:Q2670215 } ?item wdt:P463 ?assoc ; wdt:P625 ?coord . BIND(IF(?assoc = wd:Q2670215, wd:Q31, wd:Q142) AS ?country) OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }'],
-    viewpoint:  ['Panoramas', '#0E7490', 8, `${FR_BE} VALUES ?t { wd:Q6017969 wd:Q1440300 wd:Q1245089 } ?item wdt:P31 ?t ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`, true],
-    col:        ['Cols routiers', '#B91C1C', 8, `${FR_BE} ?item wdt:P31 wd:Q133056 ; wdt:P17 ?country ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= 1)`, true, 'ORDER BY DESC(?sitelinks) LIMIT 1300'],
-    gorge:      ['Gorges & Form.', '#C2410C', 8, `${FR_BE} ?item wdt:P31 wd:Q150784 ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`],
-    detour:     ['Plus Beau Détour', '#0369A1', 7, '?item wdt:P463 wd:Q3234783 ; wdt:P625 ?coord . BIND(wd:Q142 AS ?country) OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }'],
-    waterfall:  ['Cascades', '#1D4ED8', 7, `${FR_BE} ?item wdt:P31 wd:Q34038 ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`],
-    coast:      ['Caps & Falaises', '#0F766E', 7, `${FR_BE} VALUES ?t { wd:Q185113 wd:Q107679 } ?item wdt:P31 ?t ; wdt:P17 ?country ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= 1)`, false, 'ORDER BY DESC(?sitelinks) LIMIT 650'],
-    lighthouse: ['Phares', '#CA8A04', 7, `${FR_BE} ?item wdt:P31 wd:Q39715 ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`],
-    cave:       ['Grottes', '#6D28D9', 7, `${FR_BE} ?item wdt:P31 wd:Q35509 ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`],
-    spring:     ['Sources', '#0284C7', 6, `${FR_BE} ?item wdt:P31 wd:Q124714 ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`, true, 'ORDER BY DESC(?sitelinks) LIMIT 700'],
-    tree:       ['Arbres rem.', '#3F6212', 6, `${FR_BE} ?item wdt:P31 wd:Q811534 ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`],
-    megalith:   ['Mégalithes', '#57534E', 6, `${FR_BE} VALUES ?t { wd:Q101659 wd:Q193475 } ?item wdt:P31 ?t ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`, false, 'ORDER BY DESC(?sitelinks) LIMIT 900'],
-    ruin:       ['Ruines & Oubliés', '#7C2D12', 6, `${FR_BE} VALUES ?t { wd:Q109607 wd:Q350895 } ?item wdt:P31 ?t ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`, false, 'ORDER BY DESC(?sitelinks) LIMIT 700'],
-    cathedral:  ['Cathédrales', '#92400E', 6, `${FR_BE} ?item wdt:P31 wd:Q2977 ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`],
-    castle:     ['Châteaux', '#991B1B', 6, `${FR_BE} VALUES ?t { wd:Q23413 wd:Q751876 } ?item wdt:P31 ?t ; wdt:P17 ?country ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= 4)`, false, 'ORDER BY DESC(?sitelinks) LIMIT 1400'],
-    abbey:      ['Abbayes', '#78350F', 6, `${FR_BE} VALUES ?t { wd:Q160742 wd:Q44613 } ?item wdt:P31 ?t ; wdt:P17 ?country ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= 2)`, false, 'ORDER BY DESC(?sitelinks) LIMIT 750'],
-    mill:       ['Moulins', '#A16207', 5, `${FR_BE} VALUES ?t { wd:Q38720 wd:Q185187 } ?item wdt:P31 ?t ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`, false, 'ORDER BY DESC(?sitelinks) LIMIT 900'],
-    lavoir:     ['Lavoirs', '#0D9488', 5, `${FR_BE} ?item wdt:P31 wd:Q1690211 ; wdt:P17 ?country ; wdt:P625 ?coord . OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }`, false, 'ORDER BY DESC(?sitelinks) LIMIT 700'],
-    bridge:     ['Ponts & Viaducs', '#52525B', 5, `${FR_BE} VALUES ?t { wd:Q181348 wd:Q12570 wd:Q12280 } ?item wdt:P31 ?t ; wdt:P17 ?country ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= 4)`, false, 'ORDER BY DESC(?sitelinks) LIMIT 550'],
-    lake:       ['Lacs & Étangs', '#0369A1', 5, `${FR_BE} ?item wdt:P31 wd:Q23397 ; wdt:P17 ?country ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= 1)`, true, 'ORDER BY DESC(?sitelinks) LIMIT 1100'],
-    dam:        ['Barrages', '#44403C', 5, `${FR_BE} ?item wdt:P31 wd:Q12323 ; wdt:P17 ?country ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= 1)`, false, 'ORDER BY DESC(?sitelinks) LIMIT 450'],
-    arch:       ['Archéologie', '#854D0E', 5, `${FR_BE} ?item wdt:P31 wd:Q839954 ; wdt:P17 ?country ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= 3)`, false, 'ORDER BY DESC(?sitelinks) LIMIT 450'],
-    garden:     ['Jardins', '#BE185D', 4, '?item wdt:P1435 wd:Q498842 ; wdt:P17 wd:Q142 ; wdt:P625 ?coord . BIND(wd:Q142 AS ?country) OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }'],
-    nature:     ['Parcs & Réserves', '#4D7C0F', 4, `${FR_BE} VALUES ?t { wd:Q179049 wd:Q46169 } ?item wdt:P31 ?t ; wdt:P17 ?country ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= 1)`, false, 'ORDER BY DESC(?sitelinks) LIMIT 650'],
-    beach:      ['Plages', '#D97706', 4, `${FR_BE} ?item wdt:P31 wd:Q40080 ; wdt:P17 ?country ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= 1)`, false, 'ORDER BY DESC(?sitelinks) LIMIT 550'],
-    monument:   ['Monuments', '#B45309', 3, 'MONUMENT'],
-    lidl:       ['Lidl', '#0050AA', 1, null],
-    leclerc:    ['E.Leclerc', '#E65100', 1, null]
+  // --- Générateurs SPARQL compacts (France wd:Q142 + Belgique wd:Q31) ---
+  const sparql = (where, { min = 0, ele = false, limit = 0, hasSitelinks = false } = {}) => {
+    const sl = hasSitelinks ? '' : (min > 0 ? `?item wikibase:sitelinks ?sitelinks . FILTER(?sitelinks >= ${min})` : 'OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }');
+    const eleOpt = ele ? 'OPTIONAL { ?item wdt:P2044 ?ele . }' : '';
+    const tail = limit > 0 ? `ORDER BY DESC(?sitelinks) LIMIT ${limit}` : '';
+    return `SELECT DISTINCT ?item ?itemLabel ?itemDescription ?coord ?sitelinks${ele ? ' ?ele' : ''} ?image ?frwiki ?country WHERE { ${where} ${sl} ${eleOpt} OPTIONAL { ?item wdt:P18 ?image . } OPTIONAL { ?frwiki schema:about ?item ; schema:isPartOf <https://fr.wikipedia.org/> . } SERVICE wikibase:label { bd:serviceParam wikibase:language "fr,en". } } ${tail}`.trim();
   };
   
-  const CATEGORIES = Object.fromEntries(Object.entries(CAT_DEFS).map(([k, [label, color, priority, where, hasEle, tail]]) => [
-    k, { label, color, priority, query: where === 'MONUMENT' ? MONUMENT_QUERY : where ? buildQuery(where, hasEle, tail) : null }
-  ]));
+  const byType = (ids, opts = {}) => {
+    const list = Array.isArray(ids) ? ids : [ids];
+    const typeClause = list.length === 1
+      ? `?item wdt:P31 wd:${list[0]}`
+      : `VALUES ?t { ${list.map((id) => `wd:${id}`).join(' ')} } ?item wdt:P31 ?t`;
+    return sparql(`VALUES ?country { wd:Q142 wd:Q31 } ${typeClause} ; wdt:P17 ?country ; wdt:P625 ?coord .`, opts);
+  };
+  
+  const cat = (label, color, priority, query = null) => ({ label, color, priority, query });
+  
+  // --- 27 catégories Wikidata + 2 catégories magasins (JSON paresseux) ---
+  const CATEGORIES = {
+    unesco:     cat('UNESCO',           '#7E22CE', 10, sparql('VALUES ?country { wd:Q142 wd:Q31 } ?item wdt:P757 ?whc ; wdt:P17 ?country ; wdt:P625 ?coord .')),
+    village:    cat('Plus Beau Village','#15803D',  9, sparql('VALUES ?assoc { wd:Q1010307 wd:Q2670215 } ?item wdt:P463 ?assoc ; wdt:P625 ?coord . BIND(IF(?assoc = wd:Q2670215, wd:Q31, wd:Q142) AS ?country)')),
+    viewpoint:  cat('Panoramas',        '#0E7490',  8, byType(['Q6017969', 'Q1440300', 'Q1245089'], { ele: true })),
+    col:        cat('Cols routiers',    '#B91C1C',  8, byType('Q133056', { min: 1, ele: true, limit: 1300 })),
+    gorge:      cat('Gorges & Form.',   '#C2410C',  8, byType('Q150784')),
+    detour:     cat('Plus Beau Détour', '#0369A1',  7, sparql('?item wdt:P463 wd:Q3234783 ; wdt:P625 ?coord . BIND(wd:Q142 AS ?country)')),
+    waterfall:  cat('Cascades',         '#1D4ED8',  7, byType('Q34038')),
+    coast:      cat('Caps & Falaises',  '#0F766E',  7, byType(['Q185113', 'Q107679'], { min: 1, limit: 650 })),
+    lighthouse: cat('Phares',           '#CA8A04',  7, byType('Q39715')),
+    cave:       cat('Grottes',          '#6D28D9',  7, byType('Q35509')),
+    spring:     cat('Sources',          '#0284C7',  6, byType('Q124714', { ele: true, limit: 700 })),
+    tree:       cat('Arbres rem.',      '#3F6212',  6, byType('Q811534')),
+    megalith:   cat('Mégalithes',       '#57534E',  6, byType(['Q101659', 'Q193475'], { limit: 900 })),
+    ruin:       cat('Ruines & Oubliés', '#7C2D12',  6, byType(['Q109607', 'Q350895'], { limit: 700 })),
+    cathedral:  cat('Cathédrales',      '#92400E',  6, byType('Q2977')),
+    castle:     cat('Châteaux',         '#991B1B',  6, byType(['Q23413', 'Q751876'], { min: 4, limit: 1400 })),
+    abbey:      cat('Abbayes',          '#78350F',  6, byType(['Q160742', 'Q44613'], { min: 2, limit: 750 })),
+    mill:       cat('Moulins',          '#A16207',  5, byType(['Q38720', 'Q185187'], { limit: 900 })),
+    lavoir:     cat('Lavoirs',          '#0D9488',  5, byType('Q1690211', { limit: 700 })),
+    bridge:     cat('Ponts & Viaducs',  '#52525B',  5, byType(['Q181348', 'Q12570', 'Q12280'], { min: 4, limit: 550 })),
+    lake:       cat('Lacs & Étangs',    '#0369A1',  5, byType('Q23397', { min: 1, ele: true, limit: 1100 })),
+    dam:        cat('Barrages',         '#44403C',  5, byType('Q12323', { min: 1, limit: 450 })),
+    arch:       cat('Archéologie',      '#854D0E',  5, byType('Q839954', { min: 3, limit: 450 })),
+    garden:     cat('Jardins',          '#BE185D',  4, sparql('?item wdt:P1435 wd:Q498842 ; wdt:P17 wd:Q142 ; wdt:P625 ?coord . BIND(wd:Q142 AS ?country)')),
+    nature:     cat('Parcs & Réserves', '#4D7C0F',  4, byType(['Q179049', 'Q46169'], { min: 1, limit: 650 })),
+    beach:      cat('Plages',           '#D97706',  4, byType('Q40080', { min: 1, limit: 550 })),
+    monument:   cat('Monuments',        '#B45309',  3, sparql('{ ?item wdt:P1435 wd:Q10387684 ; wdt:P17 wd:Q142 ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . BIND(wd:Q142 AS ?country) FILTER(?sitelinks >= 10) } UNION { ?item wdt:P1435 wd:Q2218240 ; wdt:P17 wd:Q31 ; wdt:P625 ?coord ; wikibase:sitelinks ?sitelinks . BIND(wd:Q31 AS ?country) FILTER(?sitelinks >= 3) }', { hasSitelinks: true, limit: 1250 })),
+    lidl:       cat('Lidl',             '#0050AA',  1),
+    leclerc:    cat('E.Leclerc',        '#E65100',  1)
+  };
+  
   const STORE_CATS = new Set(['lidl', 'leclerc']);
   const SCENIC_CAT_KEYS = Object.keys(CATEGORIES).filter((k) => !STORE_CATS.has(k));
   const WIKIDATA_KEYS = SCENIC_CAT_KEYS.filter((k) => CATEGORIES[k].query);
   
+  // --- Niveaux, presets, altitude & tris ---
   const TIERS = [
     [4, 'Mythique', '★★★', '#B45309'],
-    [3, 'Majeur', '★★', '#C2410C'],
-    [2, 'Notable', '★', '#0E7490'],
-    [1, 'Méconnu', '', '#78716C'],
-    [0, 'Local', '', '#64748B']
+    [3, 'Majeur',   '★★',  '#C2410C'],
+    [2, 'Notable',  '★',   '#0E7490'],
+    [1, 'Méconnu',  '',    '#78716C'],
+    [0, 'Local',    '',    '#64748B']
   ];
   const TIER_BY_ID = Object.fromEntries(TIERS.map((t) => [t[0], t]));
-  const ALL_TIERS = [0, 1, 2, 3, 4];
+  const ALL_TIERS = TIERS.map((t) => t[0]);
   
   const ELE_OPTIONS = [['0', 'Toutes altitudes'], ['500', '≥ 500 m'], ['1000', '≥ 1 000 m'], ['1500', '≥ 1 500 m'], ['2000', '≥ 2 000 m']];
   const GEM_CATS = ['viewpoint', 'waterfall', 'gorge', 'cave', 'spring', 'tree', 'megalith', 'lavoir', 'mill', 'ruin', 'coast', 'lake'];
   
   const PRESETS = {
-    all: ['Tout', SCENIC_CAT_KEYS, ALL_TIERS],
-    inedits: ['Inédits', GEM_CATS, [0, 1]],
-    nature: ['Nature', ['viewpoint', 'col', 'gorge', 'waterfall', 'coast', 'cave', 'spring', 'tree', 'lake', 'nature', 'beach', 'dam'], ALL_TIERS],
-    heritage: ['Patrimoine', ['unesco', 'village', 'detour', 'castle', 'abbey', 'cathedral', 'bridge', 'arch', 'megalith', 'ruin', 'mill', 'lavoir', 'garden', 'monument'], ALL_TIERS],
-    none: ['Aucun', [], ALL_TIERS]
+    all:      ['Tout',       SCENIC_CAT_KEYS, ALL_TIERS],
+    inedits:  ['Inédits',    GEM_CATS, [0, 1]],
+    nature:   ['Nature',     ['viewpoint', 'col', 'gorge', 'waterfall', 'coast', 'cave', 'spring', 'tree', 'lake', 'nature', 'beach', 'dam'], ALL_TIERS],
+    heritage: ['Patrimoine', ['unesco', 'village', 'detour', 'castle', 'abbey', 'cathedral', 'bridge', 'lighthouse', 'arch', 'megalith', 'ruin', 'mill', 'lavoir', 'garden', 'monument'], ALL_TIERS],
+    none:     ['Aucun',      [], ALL_TIERS]
   };
   const QUICK_PRESETS = ['all', 'inedits', 'nature', 'heritage'];
   
@@ -380,18 +381,22 @@
     ? [...new Set([...savedUi.activeCats.filter((k) => SCENIC_CAT_KEYS.includes(k)), ...SCENIC_CAT_KEYS.filter((k) => !knownCats.has(k))])]
     : SCENIC_CAT_KEYS;
   
-  const initRegions = Array.isArray(savedUi.regions)
+  const rawInitRegions = Array.isArray(savedUi.regions)
     ? savedUi.regions
     : (savedUi.region && savedUi.region !== 'all' && savedUi.region !== 'FR' ? [savedUi.region === 'BE' ? 'Belgique' : savedUi.region] : []);
+  const initBe = typeof savedUi.beSelected === 'boolean' ? savedUi.beSelected : rawInitRegions.includes('Belgique');
+  const initRegions = rawInitRegions.filter((r) => r !== 'Belgique');
   const initSubzones = Array.isArray(savedUi.subzones)
     ? savedUi.subzones
-    : (savedUi.subzone && savedUi.subzone !== 'all' && initRegions.length === 1 ? [`${initRegions[0]}|${savedUi.subzone}`] : []);
+    : (savedUi.subzone && savedUi.subzone !== 'all' && rawInitRegions.length === 1 ? [`${rawInitRegions[0]}|${savedUi.subzone}`] : []);
   
   const ui = { positions: savedUi.positions || {} };
   const activeCats = new Set(initCats);
   const selectedTiers = new Set(Array.isArray(savedUi.tiers) ? savedUi.tiers.map(Number).filter((t) => TIER_BY_ID[t]) : ALL_TIERS);
   const selectedRegions = new Set(initRegions);
   const selectedSubzones = new Set(initSubzones);
+  let beSelected = initBe;
+  let zoneMode = savedUi.zoneMode === 'custom' || initRegions.length || initBe ? 'custom' : 'all';
   const hiddenStores = new Set(Array.isArray(savedUi.hiddenStores) ? savedUi.hiddenStores : []);
   let showCemeteries = Boolean(savedUi.showCemeteries);
   let showStores = Boolean(savedUi.showStores);
@@ -401,7 +406,7 @@
   const saveUi = () => writeJson(KEYS.ui, {
     positions: ui.positions, activeCats: [...activeCats], knownCats: SCENIC_CAT_KEYS,
     tiers: [...selectedTiers], status: filters.status, minEle: filters.minEle,
-    regions: [...selectedRegions], subzones: [...selectedSubzones],
+    zoneMode, beSelected, regions: [...selectedRegions], subzones: [...selectedSubzones],
     hiddenStores: [...hiddenStores], showCemeteries, showStores
   });
   
@@ -608,7 +613,6 @@
     const src = Array.isArray(saved?.items) && saved.items.length ? saved : readJson(KEYS.data, null);
     if (Array.isArray(src?.items) && src.items.length) {
       savedUpdatedAt = src.updatedAt || null;
-      // Ignore les anciens cimetières et magasins stockés dans dataset avant leur passage en JSON lazy
       const clean = src.items.filter((p) => {
         if (p.cat === 'cemetery' && (!p.tags || p.tags.length === 1)) return false;
         if (STORE_CATS.has(p.cat) && (!p.tags || p.tags.length === 1)) return false;
@@ -680,28 +684,6 @@
     }
   }
   
-  function getFilteredCemeteries() {
-    if (!showCemeteries || !CEM_PTS) return [];
-    const zKey = `${[...selectedRegions].sort().join(',')}|${[...selectedSubzones].sort().join(',')}`;
-    if (cemCacheKey === zKey) return cemFiltered;
-    const focus = activeFocusZones();
-    const out = [];
-    if (!focus.length) {
-      for (let i = 0; i < CEM_PTS.length; i += 2) out.push([CEM_PTS[i], CEM_PTS[i + 1]]);
-    } else {
-      for (let i = 0; i < CEM_PTS.length; i += 2) {
-        const lng = CEM_PTS[i], lat = CEM_PTS[i + 1];
-        for (const z of focus) {
-          const [w, s, e, n] = z.box;
-          if (lng >= w && lng <= e && lat >= s && lat <= n && pointInGeom(lng, lat, z.geom)) { out.push([lng, lat]); break; }
-        }
-      }
-    }
-    cemCacheKey = zKey;
-    cemFiltered = out;
-    return out;
-  }
-  
   // --- Chargement paresseux des magasins (stores-data.json -> IDB) ---
   function unpackStores(rows) {
     const list = rows.map(([id, code, name, city, hours, lng, lat]) => {
@@ -751,23 +733,56 @@
     }
   }
   
-  function getFilteredStores() {
-    if (!showStores || !STORES) return [];
-    const zKey = `${[...selectedRegions].sort().join(',')}|${[...selectedSubzones].sort().join(',')}|${hiddenStores.size}`;
-    if (storeCacheKey === zKey) return storeFiltered;
+  // --- Filtrage commun par zones ---
+  function filterByFocus(items, isStore = false) {
+    if (zoneMode === 'all') return isStore ? items.filter((s) => !hiddenStores.has(s.id)) : items;
     const focus = activeFocusZones();
+    if (!focus.length) return [];
     const out = [];
-    for (const s of STORES) {
-      if (hiddenStores.has(s.id)) continue;
-      if (!focus.length) { out.push(s); continue; }
-      for (const z of focus) {
-        const [w, so, e, n] = z.box;
-        if (s.lng >= w && s.lng <= e && s.lat >= so && s.lat <= n && pointInGeom(s.lng, s.lat, z.geom)) { out.push(s); break; }
+    if (isStore) {
+      for (const s of items) {
+        if (hiddenStores.has(s.id)) continue;
+        for (const z of focus) {
+          const [w, so, e, n] = z.box;
+          if (s.lng >= w && s.lng <= e && s.lat >= so && s.lat <= n && pointInGeom(s.lng, s.lat, z.geom)) { out.push(s); break; }
+        }
+      }
+    } else {
+      for (let i = 0; i < items.length; i += 2) {
+        const lng = items[i], lat = items[i + 1];
+        for (const z of focus) {
+          const [w, so, e, n] = z.box;
+          if (lng >= w && lng <= e && lat >= so && lat <= n && pointInGeom(lng, lat, z.geom)) { out.push([lng, lat]); break; }
+        }
       }
     }
-    storeCacheKey = zKey;
-    storeFiltered = out;
     return out;
+  }
+  
+  const zoneCacheSig = () => `${zoneMode}|${beSelected ? 1 : 0}|${[...selectedRegions].sort().join(',')}|${[...selectedSubzones].sort().join(',')}`;
+  
+  function getFilteredCemeteries() {
+    if (!showCemeteries || !CEM_PTS) return [];
+    const zKey = zoneCacheSig();
+    if (cemCacheKey === zKey) return cemFiltered;
+    if (zoneMode === 'all') {
+      const all = [];
+      for (let i = 0; i < CEM_PTS.length; i += 2) all.push([CEM_PTS[i], CEM_PTS[i + 1]]);
+      cemFiltered = all;
+    } else {
+      cemFiltered = filterByFocus(CEM_PTS, false);
+    }
+    cemCacheKey = zKey;
+    return cemFiltered;
+  }
+  
+  function getFilteredStores() {
+    if (!showStores || !STORES) return [];
+    const zKey = `${zoneCacheSig()}|${hiddenStores.size}`;
+    if (storeCacheKey === zKey) return storeFiltered;
+    storeFiltered = filterByFocus(STORES, true);
+    storeCacheKey = zKey;
+    return storeFiltered;
   }
   
   // --- Filtrage à facettes ---
@@ -778,9 +793,10 @@
   }
   
   function matchesZone(p, withSub = regionsWithSubSet()) {
-    if (!selectedRegions.size && !selectedSubzones.size) return true;
+    if (zoneMode === 'all') return true;
     const sk = p.subzone ? `${p.region}|${p.subzone}` : '';
     if (sk && selectedSubzones.has(sk)) return true;
+    if (p.region === 'Belgique') return beSelected && !withSub.has('Belgique');
     return selectedRegions.has(p.region) && !withSub.has(p.region);
   }
   
@@ -812,7 +828,7 @@
         if (p.region && p.region !== 'France') regionCounts[`r:${p.region}`] = (regionCounts[`r:${p.region}`] || 0) + 1;
         if (p.subzone) regionCounts[`s:${p.region}|${p.subzone}`] = (regionCounts[`s:${p.region}|${p.subzone}`] || 0) + 1;
       }
-      if (zOk && tOk) p.tags.forEach((t) => { catCounts[t] = (catCounts[t] || 0) + 1; });
+      if (zOk && tOk) p.tags.forEach((t) => { if (!STORE_CATS.has(t)) catCounts[t] = (catCounts[t] || 0) + 1; });
       if (zOk && cOk) tierCounts[p.tier]++;
       if (zOk && cOk && tOk) retained.push(p);
     }
@@ -832,19 +848,31 @@
   }
   
   function activeFocusZones() {
+    if (zoneMode === 'all') return [];
     const withSub = regionsWithSubSet();
     const out = [];
+    if (beSelected) {
+      if (withSub.has('Belgique')) BE_PROVS.forEach((sz) => { if (selectedSubzones.has(`Belgique|${sz.name}`)) out.push(sz); });
+      else if (BE_BORDER) out.push(BE_BORDER);
+    }
     for (const rName of selectedRegions) {
       if (withSub.has(rName)) subzonesForRegion(rName).forEach((sz) => { if (selectedSubzones.has(`${rName}|${sz.name}`)) out.push(sz); });
-      else if (rName === 'Belgique') { if (BE_BORDER) out.push(BE_BORDER); }
       else { const reg = REGIONS.find((x) => x.name === rName); if (reg) out.push(reg); }
     }
     return out;
   }
   
   function activeZoneLabel() {
-    if (!selectedRegions.size) return 'Zones';
-    const names = [], withSub = regionsWithSubSet();
+    if (zoneMode === 'all') return 'Zones';
+    const withSub = regionsWithSubSet();
+    if (!beSelected && !selectedRegions.size) return '0 zone';
+    if (beSelected && !selectedRegions.size && !withSub.has('Belgique')) return 'Belgique';
+    if (!beSelected && REGIONS.length && selectedRegions.size === REGIONS.length && !withSub.size) return 'France';
+    const names = [];
+    if (beSelected) {
+      if (withSub.has('Belgique')) { for (const sk of selectedSubzones) if (sk.startsWith('Belgique|')) names.push(sk.slice(9)); }
+      else names.push('Belgique');
+    }
     for (const rName of selectedRegions) {
       if (withSub.has(rName)) { for (const sk of selectedSubzones) if (sk.startsWith(`${rName}|`)) names.push(sk.slice(rName.length + 1).replace(/\s*\(\d+[AB]?\)$/, '')); }
       else names.push(rName);
@@ -853,7 +881,7 @@
   }
   
   const countActiveFilters = () => [
-    selectedRegions.size > 0, filters.minEle > 0, selectedTiers.size < ALL_TIERS.length,
+    zoneMode !== 'all', filters.minEle > 0, selectedTiers.size < ALL_TIERS.length,
     activeCats.size < SCENIC_CAT_KEYS.length, filters.status !== 'all', filters.search.trim() !== '', filters.inViewOnly
   ].filter(Boolean).length;
   
@@ -894,7 +922,98 @@
     } catch (e) {}
   }
   
-  const SOURCES = { borders: 'frpts-borders', subborders: 'frpts-subborders', selected: 'frpts-selected', mask: 'frpts-mask', cem: 'frpts-cem', stores: 'frpts-stores', points: 'frpts-points' };
+  // --- Masque grisâtre uniforme en canvas 2D (aucun bug de trous adjacents ni de couture de tuiles) ---
+  let maskCanvas = null;
+  let maskRaf = 0;
+  
+  const lngToMercX = (lng) => (lng + 180) / 360;
+  const latToMercY = (lat) => {
+    const s = Math.sin(clamp(lat, -85.0511, 85.0511) * Math.PI / 180);
+    return 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI);
+  };
+  
+  function ensureMaskCanvas(map) {
+    if (maskCanvas && maskCanvas.isConnected) return maskCanvas;
+    const container = map.getContainer?.();
+    if (!container) return null;
+    maskCanvas = document.createElement('canvas');
+    maskCanvas.id = 'frpts-mask-canvas';
+    maskCanvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;';
+    const glContainer = container.querySelector('.maplibregl-canvas-container, .mapboxgl-canvas-container');
+    if (glContainer) glContainer.after(maskCanvas);
+    else container.appendChild(maskCanvas);
+    return maskCanvas;
+  }
+  
+  function drawMaskOverlay() {
+    maskRaf = 0;
+    const map = currentMap;
+    if (!map) return;
+    const canvas = ensureMaskCanvas(map);
+    if (!canvas) return;
+    const rect = map.getContainer().getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+  
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+  
+    const focus = display === 'hidden' ? [] : activeFocusZones();
+    if (!focus.length) return;
+  
+    const bounds = map.getBounds?.();
+    const useFast = Math.abs(map.getBearing?.() || 0) < 0.01 && Math.abs(map.getPitch?.() || 0) < 0.01;
+    let scale = 0, ox = 0, oy = 0;
+    if (useFast) {
+      const center = map.getCenter();
+      const p0 = map.project(center);
+      const p1 = map.project([center.lng + 0.1, center.lat]);
+      scale = (p1.x - p0.x) * 3600;
+      ox = p0.x - lngToMercX(center.lng) * scale;
+      oy = p0.y - latToMercY(center.lat) * scale;
+    }
+    const proj = useFast
+      ? (lng, lat) => [lngToMercX(lng) * scale + ox, latToMercY(lat) * scale + oy]
+      : (lng, lat) => { const p = map.project([lng, lat]); return [p.x, p.y]; };
+  
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = 'rgba(44, 30, 20, 0.24)';
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = '#000';
+  
+    for (const z of focus) {
+      if (bounds) {
+        const [zw, zs, ze, zn] = z.box;
+        if (ze < bounds.getWest() || zw > bounds.getEast() || zn < bounds.getSouth() || zs > bounds.getNorth()) continue;
+      }
+      const polys = z.geom.type === 'Polygon' ? [z.geom.coordinates] : z.geom.coordinates;
+      for (const poly of polys) {
+        ctx.beginPath();
+        for (const ring of poly) {
+          for (let i = 0; i < ring.length; i++) {
+            const [x, y] = proj(ring[i][0], ring[i][1]);
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.closePath();
+        }
+        ctx.fill('evenodd');
+      }
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  
+  function scheduleMaskOverlay() {
+    if (!maskRaf) maskRaf = requestAnimationFrame(drawMaskOverlay);
+  }
+  
+  // --- Couches MapLibre ---
+  const SOURCES = { borders: 'frpts-borders', subborders: 'frpts-subborders', cem: 'frpts-cem', stores: 'frpts-stores', points: 'frpts-points' };
   const HIT_LAYERS = ['frpts-stores', 'frpts-dot-main', 'frpts-dot-local'];
   const LABEL_LAYERS = ['frpts-lbl-top', 'frpts-lbl-mid', 'frpts-lbl-low'];
   const boundMaps = new WeakSet();
@@ -922,11 +1041,8 @@
       'circle-stroke-color': ['case', ['==', ['get', 'selected'], 1], '#D97706', ['>=', ['get', 'tier'], 4], '#F59E0B', '#FFFBF2']
     };
     const defs = [
-      { id: 'frpts-mask-fill', type: 'fill', source: SOURCES.mask, paint: { 'fill-color': '#2C1E14', 'fill-opacity': 0.24, 'fill-antialias': false } },
-      { id: 'frpts-selected-fill', type: 'fill', source: SOURCES.selected, paint: { 'fill-color': '#A8440E', 'fill-opacity': 0.08, 'fill-antialias': false } },
       { id: 'frpts-borders-line', type: 'line', source: SOURCES.borders, layout: round, paint: { 'line-color': '#78350F', 'line-width': byZoom(5, 1.1, 11, 2), 'line-opacity': 0.42 } },
       { id: 'frpts-subborders-line', type: 'line', source: SOURCES.subborders, layout: round, paint: { 'line-color': '#92400E', 'line-width': 1, 'line-opacity': 0.4, 'line-dasharray': [3, 3] } },
-      { id: 'frpts-selected-line', type: 'line', source: SOURCES.selected, layout: round, paint: { 'line-color': '#9A3412', 'line-width': 2.2, 'line-opacity': 0.85 } },
       { id: 'frpts-cem-dots', type: 'circle', source: SOURCES.cem, minzoom: 8, paint: { 'circle-radius': byZoom(8, 2.2, 13, 4.6), 'circle-color': '#64748B', 'circle-stroke-width': 1, 'circle-stroke-color': '#FFFBF2', 'circle-opacity': 0.86 } },
       { id: 'frpts-dot-local', type: 'circle', source: SOURCES.points, minzoom: 9, filter: ['all', ['==', ['get', 'tier'], 0], ['==', ['get', 'selected'], 0]], paint: dotPaint },
       { id: 'frpts-dot-main', type: 'circle', source: SOURCES.points, filter: ['any', ['>=', ['get', 'tier'], 1], ['==', ['get', 'selected'], 1]], layout: { 'circle-sort-key': ['get', 'tier'] }, paint: dotPaint },
@@ -956,7 +1072,7 @@
   
   function buildGeoJson(facets, needCem, needStores) {
     const fc = (features) => ({ type: 'FeatureCollection', features });
-    if (display === 'hidden') return { borders: fc([]), subborders: fc([]), selected: fc([]), mask: fc([]), cem: fc([]), stores: fc([]), points: fc([]) };
+    if (display === 'hidden') return { borders: fc([]), subborders: fc([]), cem: fc([]), stores: fc([]), points: fc([]) };
   
     const seenSel = new Set(), list = [];
     for (const p of facets.mapRetained) { list.push(p); if (p.id === selectedId) seenSel.add(p.id); }
@@ -980,11 +1096,9 @@
     })) : null;
   
     const borders = [...REGIONS, ...(BE_BORDER ? [BE_BORDER] : [])].map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom }));
-    const subborders = [...selectedRegions].flatMap((r) => subzonesForRegion(r)).map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom }));
-    const focus = activeFocusZones();
-    const maskFeat = focus.length === 1 ? buildMaskFeature(focus[0].geom) : null;
-    const selectedFeats = focus.length >= 2 ? focus.map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom })) : [];
-    return { borders: fc(borders), subborders: fc(subborders), selected: fc(selectedFeats), mask: fc(maskFeat ? [maskFeat] : []), cem: cem ? fc(cem) : null, stores: stores ? fc(stores) : null, points: fc(points) };
+    const subList = [...selectedRegions, ...(beSelected ? ['Belgique'] : [])];
+    const subborders = subList.flatMap((r) => subzonesForRegion(r)).map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom }));
+    return { borders: fc(borders), subborders: fc(subborders), cem: cem ? fc(cem) : null, stores: stores ? fc(stores) : null, points: fc(points) };
   }
   
   function mapPadding() {
@@ -1014,7 +1128,7 @@
         if (data[k] === null) return;
         const src = map.getSource(id);
         if (src) src.setData(data[k]);
-        else map.addSource(id, k === 'mask' ? { type: 'geojson', data: data[k], tolerance: 0, buffer: 64 } : { type: 'geojson', data: data[k] });
+        else map.addSource(id, { type: 'geojson', data: data[k] });
       });
       lastCemRef = display === 'hidden' ? null : facets.cemPts;
       lastStoresRef = display === 'hidden' ? null : facets.storePts;
@@ -1028,6 +1142,7 @@
     }
     const lblVis = display === 'full' ? 'visible' : 'none';
     LABEL_LAYERS.forEach((id) => { if (map.getLayer(id)) try { map.setLayoutProperty(id, 'visibility', lblVis); } catch (e) {} });
+    scheduleMaskOverlay();
   }
   
   function pointAt(pt, radius) {
@@ -1085,6 +1200,8 @@
       if (id && pKeyDown) select(id);
       else if (selectedId === null && !selectedCem) renderCard();
     });
+    map.on('move', () => { if (map === currentMap) scheduleMaskOverlay(); });
+    map.on('resize', () => { if (map === currentMap) scheduleMaskOverlay(); });
     map.on('moveend', () => {
       if (map === currentMap && filters.inViewOnly) {
         cachedFacets = computeFacets(); renderToolbar(cachedFacets);
@@ -1259,7 +1376,7 @@
     const storeLbl = state.storeLoading ? 'Lidl/Leclerc…' : (showStores && facets.storeCount ? `Lidl/Leclerc (${facets.storeCount})` : 'Lidl/Leclerc');
     nodes.toolbar.innerHTML = `<span data-drag style="cursor:grab;color:#8C6E54" title="Déplacer">⠿</span>`
       + btn('toggle-panel', state.loading ? 'Chargement…' : `POI (${facets.retained.length})${changed ? ' •' : ''}`, panelOpen ? 'frp-btn-accent' : '', 'Ouvrir liste et filtres')
-      + btn('toggle-zone-menu', `${esc(activeZoneLabel())} ▾`, zoneMenuOpen || selectedRegions.size ? 'frp-btn-accent' : '', 'Choisir régions / départements')
+      + btn('toggle-zone-menu', `${esc(activeZoneLabel())} ▾`, zoneMenuOpen || zoneMode !== 'all' ? 'frp-btn-accent' : '', 'Choisir régions / départements')
       + btn('toggle-cem', cemLbl, showCemeteries ? 'frp-btn-cem' : '', "Cimetières (points d'eau)")
       + btn('toggle-stores', storeLbl, showStores ? 'frp-btn-store' : '', 'Magasins Lidl & E.Leclerc')
       + btn('cycle-display', labels[display], '', 'Changer le mode d’affichage');
@@ -1274,33 +1391,45 @@
   
     const menuScroll = el.scrollTop;
     const rc = facets.regionCounts;
-    const regChips = [...REGIONS.map((r) => r.name), 'Belgique']
-      .map((name) => chipBtn('toggle-region', name, selectedRegions.has(name), name, rc[`r:${name}`] || 0))
-      .join('');
+    const regOnly = zoneMode === 'custom' && !beSelected && REGIONS.length > 0 && selectedRegions.size === REGIONS.length && !selectedSubzones.size;
+    const beOnly = zoneMode === 'custom' && beSelected && !selectedRegions.size;
   
-    const subSections = [...selectedRegions].map((rName) => {
+    const regChips = REGIONS.map((r) => chipBtn('toggle-region', r.name, selectedRegions.has(r.name), r.name, rc[`r:${r.name}`] || 0)).join('');
+    const subSectionHtml = (rName, title) => {
       const subs = subzonesForRegion(rName);
       if (!subs.length) return '';
       const chips = subs.map((sz) => {
         const key = `${rName}|${sz.name}`;
         return chipBtn('toggle-subzone', key, selectedSubzones.has(key), sz.name, rc[`s:${key}`] || 0);
       }).join('');
-      return `<div class="frp-sec"><div class="frp-sec-lbl"><span>${esc(rName === 'Belgique' ? 'Provinces belges' : `Départements · ${rName}`)}</span></div><div class="frp-chips">${chips}</div></div>`;
-    }).join('');
+      return `<div class="frp-sec"><div class="frp-sec-lbl"><span>${esc(title)}</span><span><button type="button" class="frp-link-btn" data-action="sub-all" data-id="${esc(rName)}">Tout cocher</button>·<button type="button" class="frp-link-btn" data-action="sub-none" data-id="${esc(rName)}">Tout décocher</button></span></div><div class="frp-chips">${chips}</div></div>`;
+    };
+  
+    const subSections = [
+      ...(beSelected ? [subSectionHtml('Belgique', 'Provinces belges')] : []),
+      ...[...selectedRegions].map((rName) => subSectionHtml(rName, `Départements · ${rName}`))
+    ].join('');
   
     el.innerHTML = `
-      <div class="frp-head"><strong>Régions & départements</strong>${btn('close-zone-menu', '✕')}</div>
-      <div class="frp-row">${btn('zone-all', 'Tout (FR+BE)', !selectedRegions.size ? 'frp-btn-accent' : '')}${btn('zone-fr', 'France')}${btn('zone-be', 'Belgique')}${selectedRegions.size ? btn('zoom-zones', 'Zoomer') : ''}</div>
-      <div class="frp-sec">${REGIONS.length ? `<div class="frp-chips">${regChips}</div>` : '<span class="frp-muted">Chargement des frontières…</span>'}</div>
+      <div class="frp-head"><strong>Zones</strong>${btn('close-zone-menu', '✕')}</div>
+      <div class="frp-row">
+        ${btn('zone-all', 'Tout (FR+BE)', zoneMode === 'all' ? 'frp-btn-accent' : '')}
+        ${btn('zone-fr', 'France', regOnly ? 'frp-btn-accent' : '')}
+        ${btn('zone-be', 'Belgique', beOnly ? 'frp-btn-accent' : '')}
+      </div>
+      <div class="frp-sec">
+        <div class="frp-sec-lbl"><span>Régions (France)</span><span>${btn('reg-all', 'Tout cocher', 'frp-link-btn')}·${btn('reg-none', 'Tout décocher', 'frp-link-btn')}</span></div>
+        ${REGIONS.length ? `<div class="frp-chips">${regChips}</div>` : '<span class="frp-muted">Chargement des frontières…</span>'}
+      </div>
       ${subSections}
-      <div class="frp-muted">Cochez plusieurs zones librement. Sans sous-zone cochée, toute la région est incluse.</div>`;
+      <div class="frp-muted">Sans sous-zone cochée dans une région, toute la région est incluse.</div>`;
     el.scrollTop = menuScroll;
   }
   
   function zoneProgressBar(facets) {
-    if (!facets.progTotal || (!facets.progDone && !selectedRegions.size)) return '';
+    if (!facets.progTotal || (!facets.progDone && zoneMode === 'all')) return '';
     const pct = Math.round((facets.progDone / facets.progTotal) * 100);
-    return `<div class="frp-muted" style="margin-bottom:3px">${esc(selectedRegions.size ? activeZoneLabel() : 'FR + BE')} · <strong>${facets.progDone} / ${facets.progTotal}</strong> visités (${pct} %)</div><div class="frp-prog"><div style="width:${pct}%"></div></div>`;
+    return `<div class="frp-muted" style="margin-bottom:3px">${esc(zoneMode === 'all' ? 'FR + BE' : activeZoneLabel())} · <strong>${facets.progDone} / ${facets.progTotal}</strong> visités (${pct} %)</div><div class="frp-prog"><div style="width:${pct}%"></div></div>`;
   }
   
   function pointRow(p, extra = '') {
@@ -1477,11 +1606,29 @@
     'toggle-panel': () => { view.shown = PAGE_SIZE; setOverlays(!panelOpen, false); },
     'toggle-zone-menu': () => setOverlays(false, !zoneMenuOpen),
     'close-zone-menu': () => setOverlays(panelOpen, false),
-    'zone-all': () => { selectedRegions.clear(); selectedSubzones.clear(); afterZoneChange(); },
-    'zone-fr': () => { selectedRegions.clear(); selectedSubzones.clear(); REGIONS.forEach((r) => selectedRegions.add(r.name)); afterZoneChange(); zoomToActiveZone(); },
-    'zone-be': () => { selectedRegions.clear(); selectedSubzones.clear(); selectedRegions.add('Belgique'); afterZoneChange(); zoomToActiveZone(); },
-    'zoom-zones': () => { setOverlays(panelOpen, false); zoomToActiveZone(); },
+    'zone-all': () => { zoneMode = 'all'; beSelected = false; selectedRegions.clear(); selectedSubzones.clear(); afterZoneChange(); },
+    'zone-fr': () => { zoneMode = 'custom'; beSelected = false; selectedSubzones.clear(); selectedRegions.clear(); REGIONS.forEach((r) => selectedRegions.add(r.name)); afterZoneChange(); zoomToActiveZone(); },
+    'zone-be': () => { zoneMode = 'custom'; beSelected = true; selectedRegions.clear(); selectedSubzones.clear(); afterZoneChange(); zoomToActiveZone(); },
+    'reg-all': () => { zoneMode = 'custom'; REGIONS.forEach((r) => selectedRegions.add(r.name)); afterZoneChange(); },
+    'reg-none': () => {
+      zoneMode = 'custom';
+      selectedRegions.clear();
+      for (const k of [...selectedSubzones]) if (!k.startsWith('Belgique|')) selectedSubzones.delete(k);
+      afterZoneChange();
+    },
+    'sub-all': (r) => {
+      zoneMode = 'custom';
+      if (r === 'Belgique') beSelected = true;
+      else selectedRegions.add(r);
+      subzonesForRegion(r).forEach((sz) => selectedSubzones.add(`${r}|${sz.name}`));
+      afterZoneChange();
+    },
+    'sub-none': (r) => {
+      for (const k of [...selectedSubzones]) if (k.startsWith(`${r}|`)) selectedSubzones.delete(k);
+      afterZoneChange();
+    },
     'toggle-region': (r) => {
+      zoneMode = 'custom';
       if (selectedRegions.has(r)) {
         selectedRegions.delete(r);
         for (const k of [...selectedSubzones]) if (k.startsWith(`${r}|`)) selectedSubzones.delete(k);
@@ -1489,9 +1636,10 @@
       afterZoneChange();
     },
     'toggle-subzone': (key) => {
+      zoneMode = 'custom';
       const r = key.slice(0, key.indexOf('|'));
       if (selectedSubzones.has(key)) selectedSubzones.delete(key);
-      else { selectedRegions.add(r); selectedSubzones.add(key); }
+      else { if (r === 'Belgique') beSelected = true; else selectedRegions.add(r); selectedSubzones.add(key); }
       afterZoneChange();
     },
     'toggle-cem': () => { showCemeteries = !showCemeteries; toggleLazyLayer(showCemeteries, CEM_PTS, loadCemeteriesLazy, 8, 'les cimetières'); },
@@ -1519,6 +1667,7 @@
     'reset-filters': () => {
       Object.assign(filters, { status: 'all', minEle: 0, search: '', inViewOnly: false });
       if (selectedId && STORES_BY_ID.has(selectedId)) selectedId = null;
+      zoneMode = 'all'; beSelected = false;
       selectedRegions.clear(); selectedSubzones.clear();
       cemCacheKey = null; storeCacheKey = null;
       showCemeteries = false; showStores = false; selectedCem = null;

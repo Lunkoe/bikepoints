@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bikepoints
 // @namespace    https://github.com/Lunkoe/bikepoints
-// @version      0.4.0
+// @version      0.4.1
 // @description  Visualiseur automnal des points remarquables, lieux inédits, cimetières et magasins Lidl / E.Leclerc (JSON paresseux) sur Komoot.
 // @author       Lunkoe
 // @match        https://www.komoot.com/*

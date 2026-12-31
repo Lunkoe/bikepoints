@@ -26,7 +26,98 @@ function ensureStoreIcons(map) {
   } catch (e) {}
 }
 
-const SOURCES = { borders: 'frpts-borders', subborders: 'frpts-subborders', selected: 'frpts-selected', mask: 'frpts-mask', cem: 'frpts-cem', stores: 'frpts-stores', points: 'frpts-points' };
+// --- Masque grisâtre uniforme en canvas 2D (aucun bug de trous adjacents ni de couture de tuiles) ---
+let maskCanvas = null;
+let maskRaf = 0;
+
+const lngToMercX = (lng) => (lng + 180) / 360;
+const latToMercY = (lat) => {
+  const s = Math.sin(clamp(lat, -85.0511, 85.0511) * Math.PI / 180);
+  return 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI);
+};
+
+function ensureMaskCanvas(map) {
+  if (maskCanvas && maskCanvas.isConnected) return maskCanvas;
+  const container = map.getContainer?.();
+  if (!container) return null;
+  maskCanvas = document.createElement('canvas');
+  maskCanvas.id = 'frpts-mask-canvas';
+  maskCanvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;';
+  const glContainer = container.querySelector('.maplibregl-canvas-container, .mapboxgl-canvas-container');
+  if (glContainer) glContainer.after(maskCanvas);
+  else container.appendChild(maskCanvas);
+  return maskCanvas;
+}
+
+function drawMaskOverlay() {
+  maskRaf = 0;
+  const map = currentMap;
+  if (!map) return;
+  const canvas = ensureMaskCanvas(map);
+  if (!canvas) return;
+  const rect = map.getContainer().getBoundingClientRect();
+  const w = Math.max(1, Math.round(rect.width));
+  const h = Math.max(1, Math.round(rect.height));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const focus = display === 'hidden' ? [] : activeFocusZones();
+  if (!focus.length) return;
+
+  const bounds = map.getBounds?.();
+  const useFast = Math.abs(map.getBearing?.() || 0) < 0.01 && Math.abs(map.getPitch?.() || 0) < 0.01;
+  let scale = 0, ox = 0, oy = 0;
+  if (useFast) {
+    const center = map.getCenter();
+    const p0 = map.project(center);
+    const p1 = map.project([center.lng + 0.1, center.lat]);
+    scale = (p1.x - p0.x) * 3600;
+    ox = p0.x - lngToMercX(center.lng) * scale;
+    oy = p0.y - latToMercY(center.lat) * scale;
+  }
+  const proj = useFast
+    ? (lng, lat) => [lngToMercX(lng) * scale + ox, latToMercY(lat) * scale + oy]
+    : (lng, lat) => { const p = map.project([lng, lat]); return [p.x, p.y]; };
+
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = 'rgba(44, 30, 20, 0.24)';
+  ctx.fillRect(0, 0, w, h);
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.fillStyle = '#000';
+
+  for (const z of focus) {
+    if (bounds) {
+      const [zw, zs, ze, zn] = z.box;
+      if (ze < bounds.getWest() || zw > bounds.getEast() || zn < bounds.getSouth() || zs > bounds.getNorth()) continue;
+    }
+    const polys = z.geom.type === 'Polygon' ? [z.geom.coordinates] : z.geom.coordinates;
+    for (const poly of polys) {
+      ctx.beginPath();
+      for (const ring of poly) {
+        for (let i = 0; i < ring.length; i++) {
+          const [x, y] = proj(ring[i][0], ring[i][1]);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+      }
+      ctx.fill('evenodd');
+    }
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function scheduleMaskOverlay() {
+  if (!maskRaf) maskRaf = requestAnimationFrame(drawMaskOverlay);
+}
+
+// --- Couches MapLibre ---
+const SOURCES = { borders: 'frpts-borders', subborders: 'frpts-subborders', cem: 'frpts-cem', stores: 'frpts-stores', points: 'frpts-points' };
 const HIT_LAYERS = ['frpts-stores', 'frpts-dot-main', 'frpts-dot-local'];
 const LABEL_LAYERS = ['frpts-lbl-top', 'frpts-lbl-mid', 'frpts-lbl-low'];
 const boundMaps = new WeakSet();
@@ -54,11 +145,8 @@ function layerDefs(map) {
     'circle-stroke-color': ['case', ['==', ['get', 'selected'], 1], '#D97706', ['>=', ['get', 'tier'], 4], '#F59E0B', '#FFFBF2']
   };
   const defs = [
-    { id: 'frpts-mask-fill', type: 'fill', source: SOURCES.mask, paint: { 'fill-color': '#2C1E14', 'fill-opacity': 0.24, 'fill-antialias': false } },
-    { id: 'frpts-selected-fill', type: 'fill', source: SOURCES.selected, paint: { 'fill-color': '#A8440E', 'fill-opacity': 0.08, 'fill-antialias': false } },
     { id: 'frpts-borders-line', type: 'line', source: SOURCES.borders, layout: round, paint: { 'line-color': '#78350F', 'line-width': byZoom(5, 1.1, 11, 2), 'line-opacity': 0.42 } },
     { id: 'frpts-subborders-line', type: 'line', source: SOURCES.subborders, layout: round, paint: { 'line-color': '#92400E', 'line-width': 1, 'line-opacity': 0.4, 'line-dasharray': [3, 3] } },
-    { id: 'frpts-selected-line', type: 'line', source: SOURCES.selected, layout: round, paint: { 'line-color': '#9A3412', 'line-width': 2.2, 'line-opacity': 0.85 } },
     { id: 'frpts-cem-dots', type: 'circle', source: SOURCES.cem, minzoom: 8, paint: { 'circle-radius': byZoom(8, 2.2, 13, 4.6), 'circle-color': '#64748B', 'circle-stroke-width': 1, 'circle-stroke-color': '#FFFBF2', 'circle-opacity': 0.86 } },
     { id: 'frpts-dot-local', type: 'circle', source: SOURCES.points, minzoom: 9, filter: ['all', ['==', ['get', 'tier'], 0], ['==', ['get', 'selected'], 0]], paint: dotPaint },
     { id: 'frpts-dot-main', type: 'circle', source: SOURCES.points, filter: ['any', ['>=', ['get', 'tier'], 1], ['==', ['get', 'selected'], 1]], layout: { 'circle-sort-key': ['get', 'tier'] }, paint: dotPaint },
@@ -88,7 +176,7 @@ const hasAllLayers = (map) => Boolean(map.getSource(SOURCES.points) && map.getSo
 
 function buildGeoJson(facets, needCem, needStores) {
   const fc = (features) => ({ type: 'FeatureCollection', features });
-  if (display === 'hidden') return { borders: fc([]), subborders: fc([]), selected: fc([]), mask: fc([]), cem: fc([]), stores: fc([]), points: fc([]) };
+  if (display === 'hidden') return { borders: fc([]), subborders: fc([]), cem: fc([]), stores: fc([]), points: fc([]) };
 
   const seenSel = new Set(), list = [];
   for (const p of facets.mapRetained) { list.push(p); if (p.id === selectedId) seenSel.add(p.id); }
@@ -112,11 +200,9 @@ function buildGeoJson(facets, needCem, needStores) {
   })) : null;
 
   const borders = [...REGIONS, ...(BE_BORDER ? [BE_BORDER] : [])].map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom }));
-  const subborders = [...selectedRegions].flatMap((r) => subzonesForRegion(r)).map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom }));
-  const focus = activeFocusZones();
-  const maskFeat = focus.length === 1 ? buildMaskFeature(focus[0].geom) : null;
-  const selectedFeats = focus.length >= 2 ? focus.map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom })) : [];
-  return { borders: fc(borders), subborders: fc(subborders), selected: fc(selectedFeats), mask: fc(maskFeat ? [maskFeat] : []), cem: cem ? fc(cem) : null, stores: stores ? fc(stores) : null, points: fc(points) };
+  const subList = [...selectedRegions, ...(beSelected ? ['Belgique'] : [])];
+  const subborders = subList.flatMap((r) => subzonesForRegion(r)).map((z) => ({ type: 'Feature', properties: {}, geometry: z.geom }));
+  return { borders: fc(borders), subborders: fc(subborders), cem: cem ? fc(cem) : null, stores: stores ? fc(stores) : null, points: fc(points) };
 }
 
 function mapPadding() {
@@ -146,7 +232,7 @@ function drawMap(facets = cachedFacets || computeFacets()) {
       if (data[k] === null) return;
       const src = map.getSource(id);
       if (src) src.setData(data[k]);
-      else map.addSource(id, k === 'mask' ? { type: 'geojson', data: data[k], tolerance: 0, buffer: 64 } : { type: 'geojson', data: data[k] });
+      else map.addSource(id, { type: 'geojson', data: data[k] });
     });
     lastCemRef = display === 'hidden' ? null : facets.cemPts;
     lastStoresRef = display === 'hidden' ? null : facets.storePts;
@@ -160,6 +246,7 @@ function drawMap(facets = cachedFacets || computeFacets()) {
   }
   const lblVis = display === 'full' ? 'visible' : 'none';
   LABEL_LAYERS.forEach((id) => { if (map.getLayer(id)) try { map.setLayoutProperty(id, 'visibility', lblVis); } catch (e) {} });
+  scheduleMaskOverlay();
 }
 
 function pointAt(pt, radius) {
@@ -217,6 +304,8 @@ function bindMap(map) {
     if (id && pKeyDown) select(id);
     else if (selectedId === null && !selectedCem) renderCard();
   });
+  map.on('move', () => { if (map === currentMap) scheduleMaskOverlay(); });
+  map.on('resize', () => { if (map === currentMap) scheduleMaskOverlay(); });
   map.on('moveend', () => {
     if (map === currentMap && filters.inViewOnly) {
       cachedFacets = computeFacets(); renderToolbar(cachedFacets);
